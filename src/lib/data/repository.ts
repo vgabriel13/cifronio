@@ -193,15 +193,28 @@ export async function getCatalogFacets(): Promise<CatalogFacets> {
   let pairs: Array<{ genre: string; artist: string }> = [];
 
   if (supabase) {
-    const { data, error } = await supabase
-      .from("songs")
-      .select("genre, artist");
+    let offset = 0;
+    const pageSize = 1000;
+    while (offset < 20000) {
+      const { data, error } = await supabase
+        .from("songs")
+        .select("genre, artist")
+        .order("id", { ascending: true })
+        .range(offset, offset + pageSize - 1);
 
-    if (error) throw new Error(error.message);
-    pairs = (data ?? []).map((row: { genre?: string; artist?: string }) => ({
-      genre: normalizeGenre(row.genre),
-      artist: (row.artist ?? "Artista Desconhecido").trim(),
-    }));
+      if (error) throw new Error(error.message);
+      if (!data || data.length === 0) break;
+
+      for (const row of data as Array<{ genre?: string; artist?: string }>) {
+        pairs.push({
+          genre: normalizeGenre(row.genre),
+          artist: (row.artist ?? "Artista Desconhecido").trim(),
+        });
+      }
+
+      if (data.length < pageSize) break;
+      offset += pageSize;
+    }
   } else {
     const store = readLocalStore();
     pairs = store.songs.map((s) => ({
