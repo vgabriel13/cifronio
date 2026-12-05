@@ -21,6 +21,7 @@ import {
   Loader2,
   AlertCircle,
   CheckCircle2,
+  WrapText,
 } from "lucide-react";
 import type {
   AccidentalPreference,
@@ -31,6 +32,7 @@ import { ChordSheetRenderer } from "@/components/ChordSheetRenderer";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
 import { useTheme } from "@/components/ThemeProvider";
 import { useChordAudioSync } from "@/hooks/useChordAudioSync";
+import { useViewportProfile } from "@/hooks/useViewportProfile";
 import type { FollowerSensitivity } from "@/lib/audio/chordFollower";
 import {
   formatSemitoneDelta,
@@ -66,6 +68,7 @@ export function CifraViewerClient({
   playlistContext,
 }: CifraViewerClientProps) {
   const { theme, toggleTheme } = useTheme();
+  const viewport = useViewportProfile();
 
   const initialSemitones = playlistContext?.savedSemitones ?? 0;
   const [semitones, setSemitones] = useState<number>(initialSemitones);
@@ -74,7 +77,16 @@ export function CifraViewerClient({
   const [accidentalPref, setAccidentalPref] = useState<AccidentalPreference>(
     () => inferAccidentalPreference(song.original_key)
   );
-  const [fontSizePx, setFontSizePx] = useState<number>(15);
+  const [fontSizePx, setFontSizePx] = useState<number>(14);
+  const [userFontOverride, setUserFontOverride] = useState<boolean>(false);
+  const [wrapToFit, setWrapToFit] = useState<boolean>(true);
+
+  // Automatically adapt font size to detected viewport tier until user manually adjusts A-/A+
+  useEffect(() => {
+    if (!userFontOverride) {
+      setFontSizePx(viewport.recommendedFontSizePx);
+    }
+  }, [viewport.recommendedFontSizePx, userFontOverride]);
 
   // Auto-scroll state
   const [isScrolling, setIsScrolling] = useState(false);
@@ -513,12 +525,17 @@ export function CifraViewerClient({
       </header>
 
       {/* Main Monospace Chord Sheet */}
-      <main className="mx-auto max-w-3xl px-4 pt-5">
+      <main
+        className={`mx-auto max-w-3xl pt-4 ${
+          viewport.tier === "xs" ? "px-2.5" : "px-3.5 sm:px-5"
+        }`}
+      >
         <ChordSheetRenderer
           blocks={song.content_blocks}
           semitones={semitones}
           accidentalPreference={accidentalPref}
           fontSizePx={fontSizePx}
+          wrapToFit={wrapToFit}
           audioSync={{
             enabled: audioSync.isListening,
             activeChordIndex: audioSync.activeChordIndex,
@@ -633,8 +650,8 @@ export function CifraViewerClient({
               </div>
             </div>
 
-            {/* Mic Sync + Font size & Theme */}
-            <div className="flex items-center gap-1.5">
+            {/* Mic Sync + Wrap + Font size & Theme */}
+            <div className="flex flex-wrap items-center justify-end gap-1">
               <button
                 type="button"
                 onClick={audioSync.toggleListening}
@@ -645,7 +662,7 @@ export function CifraViewerClient({
                     ? "Desligar microfone"
                     : "Ligar reconhecimento de notas"
                 }
-                className={`flex h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition active:scale-95 ${
+                className={`flex h-11 items-center gap-1 rounded-xl px-2.5 text-xs font-bold transition active:scale-95 ${
                   audioSync.isListening
                     ? "bg-emerald-600 text-white shadow-sm"
                     : "border border-zinc-300 bg-stone-50 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
@@ -656,23 +673,54 @@ export function CifraViewerClient({
                 ) : (
                   <MicOff className="h-4 w-4" />
                 )}
-                <span>{audioSync.isListening ? "On" : "Mic"}</span>
+                <span className="hidden sm:inline">
+                  {audioSync.isListening ? "On" : "Mic"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setWrapToFit((v) => !v)}
+                aria-pressed={wrapToFit}
+                aria-label={
+                  wrapToFit
+                    ? "Desativar quebra adaptativa de linha"
+                    : "Ativar quebra adaptativa de linha"
+                }
+                title={
+                  wrapToFit
+                    ? "Texto adaptado à tela (ativo). Toque para rolar na horizontal."
+                    : "Modo linha original (scroll horizontal). Toque para adaptar à tela."
+                }
+                className={`flex h-11 w-10 items-center justify-center rounded-xl transition active:scale-95 ${
+                  wrapToFit
+                    ? "bg-orange-500/15 text-orange-600 ring-1 ring-orange-500/40 dark:text-orange-400"
+                    : "border border-zinc-300 bg-stone-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                }`}
+              >
+                <WrapText className="h-4 w-4" />
               </button>
 
               <div className="flex h-11 items-center rounded-xl border border-zinc-300 bg-stone-50 p-0.5 dark:border-zinc-700 dark:bg-zinc-900">
                 <button
                   type="button"
-                  onClick={() => setFontSizePx((f) => Math.max(11, f - 1))}
+                  onClick={() => {
+                    setUserFontOverride(true);
+                    setFontSizePx((f) => Math.max(11, f - 1));
+                  }}
                   aria-label="Diminuir fonte"
-                  className="flex h-full min-w-[36px] items-center justify-center rounded-lg text-xs font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                  className="flex h-full min-w-[32px] items-center justify-center rounded-lg text-xs font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
                 >
                   A-
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFontSizePx((f) => Math.min(24, f + 1))}
+                  onClick={() => {
+                    setUserFontOverride(true);
+                    setFontSizePx((f) => Math.min(24, f + 1));
+                  }}
                   aria-label="Aumentar fonte"
-                  className="flex h-full min-w-[36px] items-center justify-center rounded-lg text-sm font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                  className="flex h-full min-w-[32px] items-center justify-center rounded-lg text-sm font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
                 >
                   A+
                 </button>
@@ -682,7 +730,7 @@ export function CifraViewerClient({
                 type="button"
                 onClick={toggleTheme}
                 aria-label="Alternar tema claro e modo palco"
-                className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-300 bg-stone-50 text-zinc-700 transition active:scale-95 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                className="flex h-11 w-10 items-center justify-center rounded-xl border border-zinc-300 bg-stone-50 text-zinc-700 transition active:scale-95 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
               >
                 {theme === "dark" ? (
                   <Sun className="h-5 w-5 text-amber-400" />

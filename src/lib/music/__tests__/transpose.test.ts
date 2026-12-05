@@ -6,7 +6,7 @@ import {
   transposeBlocks,
   inferAccidentalPreference,
 } from "../transpose";
-import { buildAlignedChordLine } from "../alignment";
+import { buildAlignedChordLine, wrapAlignedLyricLine } from "../alignment";
 import type { ContentBlock } from "@/lib/types";
 
 describe("transpose engine", () => {
@@ -111,5 +111,50 @@ describe("dynamic chord alignment", () => {
     // Distant chord retains its exact original alignment at col 20
     expect(aligned.segments[2].renderedColumn).toBe(20);
     expect(aligned.text).toBe("C#m7 G#7(9-)        A");
+  });
+
+  it("wraps long lyric+chord lines cleanly for narrow mobile viewports without breaking chord alignment or seqIdx", () => {
+    const lyric =
+      "Quando o sol nasce devagar na varanda e o violao chama a roda toda";
+    const chords = [
+      { chord: "G7M", charIndex: 0, seqIdx: 10 },
+      { chord: "D/F#", charIndex: 20, seqIdx: 11 },
+      { chord: "Em7(9)", charIndex: 42, seqIdx: 12 },
+      { chord: "C7M", charIndex: 60, seqIdx: 13 },
+    ];
+
+    const chunks = wrapAlignedLyricLine(chords, lyric, 34);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+
+    // Every wrapped chunk fits strictly within maxCols
+    for (const chunk of chunks) {
+      expect(chunk.lyric.length).toBeLessThanOrEqual(34);
+      const lastSeg = chunk.segments[chunk.segments.length - 1];
+      if (lastSeg) {
+        expect(lastSeg.renderedColumn + lastSeg.chord.length).toBeLessThanOrEqual(34);
+      }
+    }
+
+    // All 4 chords and their seqIdx are preserved in exact order
+    const allSeqs = chunks.flatMap((c) => c.segments.map((s) => s.seqIdx));
+    expect(allSeqs).toEqual([10, 11, 12, 13]);
+    expect(chunks[0].isContinuation).toBe(false);
+    expect(chunks[1].isContinuation).toBe(true);
+  });
+
+  it("preserves chords extending past the end of the lyric string when wrapping", () => {
+    const chunks = wrapAlignedLyricLine(
+      [
+        { chord: "Am7", charIndex: 0, seqIdx: 0 },
+        { chord: "D7(9-)", charIndex: 36, seqIdx: 1 },
+      ],
+      "Curto texto",
+      24
+    );
+
+    expect(chunks.length).toBe(2);
+    expect(chunks[0].segments.map((s) => s.chord)).toEqual(["Am7"]);
+    expect(chunks[1].segments.map((s) => s.chord)).toEqual(["D7(9-)"]);
+    expect(chunks[1].segments[0].renderedColumn).toBe(0);
   });
 });

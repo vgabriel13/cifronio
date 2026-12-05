@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AccidentalPreference, ContentBlock } from "@/lib/types";
 import { parseChord, transposeBlocks } from "@/lib/music/transpose";
-import { buildAlignedChordLine } from "@/lib/music/alignment";
+import { wrapAlignedLyricLine } from "@/lib/music/alignment";
 
 export interface ChordSheetAudioSyncProps {
   enabled: boolean;
@@ -17,6 +17,7 @@ interface ChordSheetRendererProps {
   semitones?: number;
   accidentalPreference?: AccidentalPreference;
   fontSizePx?: number;
+  wrapToFit?: boolean;
   className?: string;
   audioSync?: ChordSheetAudioSyncProps;
 }
@@ -26,9 +27,72 @@ export function ChordSheetRenderer({
   semitones = 0,
   accidentalPreference = "sharp",
   fontSizePx = 15,
+  wrapToFit = true,
   className = "",
   audioSync,
 }: ChordSheetRendererProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const probeRef = useRef<HTMLSpanElement | null>(null);
+  const [maxCols, setMaxCols] = useState<number | null>(null);
+
+  // Measure real container width and exact rendered monospace glyph width across all viewports
+  useEffect(() => {
+    if (!wrapToFit) {
+      setMaxCols(null);
+      return;
+    }
+
+    const measure = () => {
+      const container = containerRef.current;
+      if (!container) return;
+
+      const availablePx = container.clientWidth;
+      if (availablePx <= 0) return;
+
+      const probeWidth = probeRef.current?.getBoundingClientRect().width ?? 0;
+      const charWidth =
+        probeWidth > 0 ? probeWidth / 10 : Math.max(6, fontSizePx * 0.605);
+
+      // Leave 6px safety margin so chords with focus rings never trigger horizontal scroll
+      const computedCols = Math.max(
+        18,
+        Math.floor((availablePx - 6) / charWidth)
+      );
+
+      setMaxCols((prev) => (prev === computedCols ? prev : computedCols));
+    };
+
+    measure();
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && containerRef.current) {
+      ro = new ResizeObserver(() => {
+        measure();
+      });
+      ro.observe(containerRef.current);
+    }
+
+    window.addEventListener("resize", measure, { passive: true });
+    window.addEventListener("orientationchange", measure, { passive: true });
+    window.visualViewport?.addEventListener("resize", measure, { passive: true });
+
+    // Re-measure once web fonts (JetBrains Mono) finish loading
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!cancelled) measure();
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("orientationchange", measure);
+      window.visualViewport?.removeEventListener("resize", measure);
+    };
+  }, [fontSizePx, wrapToFit]);
+
   const renderedBlocks = useMemo(
     () => transposeBlocks(blocks, semitones, accidentalPreference),
     [blocks, semitones, accidentalPreference]
@@ -95,13 +159,26 @@ export function ChordSheetRenderer({
 
   return (
     <div
-      className={`cifra-scroll overflow-x-auto pb-4 font-mono ${className}`}
+      ref={containerRef}
+      data-max-cols={maxCols ?? "unbounded"}
+      className={`cifra-scroll relative w-full pb-4 font-mono ${
+        wrapToFit ? "overflow-x-hidden" : "overflow-x-auto"
+      } ${className}`}
       style={{
         fontSize: `${fontSizePx}px`,
         lineHeight: 1.55,
       }}
     >
-      <div className="inline-block min-w-full space-y-2.5">
+      {/* Hidden 10-char monospace measurement probe */}
+      <span
+        ref={probeRef}
+        aria-hidden="true"
+        className="pointer-events-none invisible absolute top-0 left-0 whitespace-pre font-mono"
+      >
+        MMMMMMMMMM
+      </span>
+
+      <div className={wrapToFit ? "w-full space-y-2.5" : "inline-block min-w-full space-y-2.5"}>
         {renderedBlocks.map((block, blockIndex) => {
           if (block.type === "section") {
             return (
@@ -117,7 +194,7 @@ export function ChordSheetRenderer({
             return (
               <div
                 key={`chords-${blockIndex}`}
-                className="flex flex-wrap items-center gap-x-3 gap-y-1 py-0.5 font-bold text-orange-600 dark:text-orange-400"
+                className="flex flex-wrap items-center gap-x-2.5 gap-y-1 py-0.5 font-bold text-orange-600 dark:text-orange-400"
               >
                 {block.chords.map((chord, cIdx) => {
                   const seqIdx = chordSeqMap.get(`${blockIndex}:${cIdx}`);
@@ -148,61 +225,73 @@ export function ChordSheetRenderer({
             );
           }
 
-          // lyric_line with dynamic chord alignment above syllables
-          // Keep original indices aligned by sorting a paired array
-          const indexedChords = block.chords
-            .map((pos, originalChordIdx) => ({
-              pos,
-              seqIdx: chordSeqMap.get(`${blockIndex}:${originalChordIdx}`),
-            }))
-            .sort((a, b) => a.pos.charIndex - b.pos.charIndex);
+          // lyric_line with synchronized adaptive wrapping across any viewport width
+          const indexedChords = block.chords.map((pos, originalChordIdx) => ({
+            chord: pos.chord,
+            charIndex: pos.charIndex,
+            seqIdx: chordSeqMap.get(`${blockIndex}:${originalChordIdx}`),
+          }));
 
-          const aligned = buildAlignedChordLine(
-            indexedChords.map((x) => x.pos),
-            block.lyric
+          const chunks = wrapAlignedLyricLine(
+            indexedChords,
+            block.lyric,
+            wrapToFit ? maxCols : null
           );
 
           return (
-            <div key={`line-${blockIndex}`} className="leading-snug">
-              {aligned.segments.length > 0 && (
+            <div key={`line-${blockIndex}`} className="space-y-1.5 leading-snug">
+              {chunks.map((chunk, chunkIdx) => (
                 <div
-                  className="whitespace-pre font-bold text-orange-600 select-none dark:text-orange-400"
-                  aria-label={`Acordes: ${block.chords.map((c) => c.chord).join(", ")}`}
+                  key={chunkIdx}
+                  className={
+                    chunk.isContinuation
+                      ? "border-l-2 border-zinc-300/70 pl-2 dark:border-zinc-700/80"
+                      : undefined
+                  }
                 >
-                  {aligned.segments.map((seg, sIdx) => {
-                    const seqIdx = indexedChords[sIdx]?.seqIdx;
-                    const clickable = syncEnabled && seqIdx !== undefined;
-                    return (
-                      <React.Fragment key={sIdx}>
-                        {seg.spacesBefore > 0
-                          ? " ".repeat(seg.spacesBefore)
-                          : null}
-                        <span
-                          data-chord-seq={seqIdx}
-                          onClick={
-                            clickable
-                              ? () => audioSync?.onSelectChord?.(seqIdx)
-                              : undefined
-                          }
-                          title={
-                            clickable
-                              ? "Toque para sincronizar a partir deste acorde"
-                              : undefined
-                          }
-                          className={`${getChordStateClasses(seqIdx, false)} ${
-                            clickable ? "cursor-pointer" : ""
-                          }`}
-                        >
-                          {seg.chord}
-                        </span>
-                      </React.Fragment>
-                    );
-                  })}
+                  {chunk.segments.length > 0 && (
+                    <div
+                      className="whitespace-pre font-bold text-orange-600 select-none dark:text-orange-400"
+                      aria-label={`Acordes: ${chunk.segments.map((s) => s.chord).join(", ")}`}
+                    >
+                      {chunk.segments.map((seg, sIdx) => {
+                        const seqIdx = seg.seqIdx;
+                        const clickable = syncEnabled && seqIdx !== undefined;
+                        return (
+                          <React.Fragment key={sIdx}>
+                            {seg.spacesBefore > 0
+                              ? " ".repeat(seg.spacesBefore)
+                              : null}
+                            <span
+                              data-chord-seq={seqIdx}
+                              onClick={
+                                clickable
+                                  ? () => audioSync?.onSelectChord?.(seqIdx)
+                                  : undefined
+                              }
+                              title={
+                                clickable
+                                  ? "Toque para sincronizar a partir deste acorde"
+                                  : undefined
+                              }
+                              className={`${getChordStateClasses(seqIdx, false)} ${
+                                clickable ? "cursor-pointer" : ""
+                              }`}
+                            >
+                              {seg.chord}
+                            </span>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {(chunk.lyric.length > 0 || chunk.segments.length === 0) && (
+                    <div className="whitespace-pre text-zinc-900 dark:text-zinc-100">
+                      {chunk.lyric || "\u00A0"}
+                    </div>
+                  )}
                 </div>
-              )}
-              <div className="whitespace-pre text-zinc-900 dark:text-zinc-100">
-                {block.lyric || "\u00A0"}
-              </div>
+              ))}
             </div>
           );
         })}
