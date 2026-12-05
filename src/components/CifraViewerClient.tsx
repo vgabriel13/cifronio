@@ -16,6 +16,11 @@ import {
   ListPlus,
   Save,
   Check,
+  Mic,
+  MicOff,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
 } from "lucide-react";
 import type {
   AccidentalPreference,
@@ -25,6 +30,8 @@ import type {
 import { ChordSheetRenderer } from "@/components/ChordSheetRenderer";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
 import { useTheme } from "@/components/ThemeProvider";
+import { useChordAudioSync } from "@/hooks/useChordAudioSync";
+import type { FollowerSensitivity } from "@/lib/audio/chordFollower";
 import {
   formatSemitoneDelta,
   inferAccidentalPreference,
@@ -46,6 +53,12 @@ const SPEED_PX_PER_SEC: Record<number, number> = {
   3: 44,
   4: 66,
   5: 94,
+};
+
+const SENSITIVITY_LABELS: Record<FollowerSensitivity, string> = {
+  low: "Baixa",
+  medium: "Média",
+  high: "Alta",
 };
 
 export function CifraViewerClient({
@@ -73,6 +86,14 @@ export function CifraViewerClient({
   const [savingKey, setSavingKey] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
 
+  // Live microphone audio note/chord recognition & sequential sync
+  const audioSync = useChordAudioSync({
+    blocks: song.content_blocks,
+    semitones,
+    capo: song.capo,
+    accidentalPreference: accidentalPref,
+  });
+
   // Reset state if navigating between songs in a playlist
   useEffect(() => {
     const nextSemi = playlistContext?.savedSemitones ?? 0;
@@ -80,8 +101,16 @@ export function CifraViewerClient({
     setSavedPlaylistSemitones(nextSemi);
     setAccidentalPref(inferAccidentalPreference(song.original_key));
     setIsScrolling(false);
+    audioSync.stopListening();
     window.scrollTo({ top: 0, behavior: "instant" });
-  }, [song.id, song.original_key, playlistContext?.savedSemitones]);
+  }, [song.id, song.original_key, playlistContext?.savedSemitones]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Pause manual auto-scroll if audio sync auto-follow is turned on
+  useEffect(() => {
+    if (audioSync.isListening && audioSync.autoFollowScroll && isScrolling) {
+      setIsScrolling(false);
+    }
+  }, [audioSync.isListening, audioSync.autoFollowScroll, isScrolling]);
 
   // Smooth sub-pixel requestAnimationFrame auto-scroll
   useEffect(() => {
@@ -171,7 +200,7 @@ export function CifraViewerClient({
     : "/";
 
   return (
-    <div className="min-h-dvh pb-48">
+    <div className="min-h-dvh pb-52">
       {/* Compact Sticky Header */}
       <header className="sticky top-0 z-30 border-b border-zinc-200/80 bg-stone-50/95 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/95">
         <div className="mx-auto flex max-w-3xl items-center justify-between gap-2 px-3 py-2.5">
@@ -211,8 +240,41 @@ export function CifraViewerClient({
             </div>
           </div>
 
-          {/* Right compact controls: #/b preference + Add to Playlist */}
+          {/* Right compact controls: Mic toggle + #/b preference + Add to Playlist */}
           <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={audioSync.toggleListening}
+              disabled={audioSync.isStarting}
+              aria-pressed={audioSync.isListening}
+              aria-label={
+                audioSync.isListening
+                  ? "Desligar reconhecimento de áudio"
+                  : "Ligar reconhecimento de áudio pelo microfone"
+              }
+              title={
+                audioSync.isListening
+                  ? "Desligar reconhecimento de áudio"
+                  : "Ligar reconhecimento de áudio (sincronia ao vivo)"
+              }
+              className={`flex h-10 items-center gap-1.5 rounded-xl px-2.5 text-xs font-bold transition active:scale-95 ${
+                audioSync.isListening
+                  ? "bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-500/40"
+                  : "border border-zinc-200 bg-white text-zinc-700 hover:border-emerald-500/50 hover:text-emerald-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:text-emerald-400"
+              }`}
+            >
+              {audioSync.isStarting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : audioSync.isListening ? (
+                <Mic className="h-4 w-4 animate-pulse" />
+              ) : (
+                <MicOff className="h-4 w-4" />
+              )}
+              <span className="hidden sm:inline">
+                {audioSync.isListening ? "Ouvindo" : "Ouvir"}
+              </span>
+            </button>
+
             <div
               role="group"
               aria-label="Preferência de acidentes"
@@ -254,6 +316,171 @@ export function CifraViewerClient({
           </div>
         </div>
 
+        {/* Audio Sync Error Banner */}
+        {audioSync.error && (
+          <div className="border-t border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-700 dark:text-red-300">
+            <div className="mx-auto flex max-w-3xl items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{audioSync.error}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Live Audio Recognition HUD (visible only when Mic mode is ON) */}
+        {audioSync.isListening && (
+          <div className="border-t border-emerald-500/30 bg-emerald-500/8 px-3 py-2 dark:bg-emerald-950/35">
+            <div className="mx-auto max-w-3xl space-y-2">
+              {/* Row 1: Live frequency, sounding notes, expected chord & accuracy */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Live input level indicator */}
+                  <div
+                    className="flex h-6 w-12 items-end gap-0.5 rounded bg-zinc-900/10 px-1 py-1 dark:bg-white/10"
+                    title="Nível do microfone"
+                  >
+                    {[0.2, 0.4, 0.6, 0.8, 1].map((threshold, idx) => (
+                      <span
+                        key={idx}
+                        className={`flex-1 rounded-xs transition-all ${
+                          audioSync.rmsLevel >= threshold * 0.65
+                            ? "bg-emerald-500"
+                            : "bg-zinc-400/30"
+                        }`}
+                        style={{ height: `${(idx + 1) * 20}%` }}
+                      />
+                    ))}
+                  </div>
+
+                  {/* Detected note & Hz */}
+                  <span className="rounded-lg bg-white/80 px-2 py-0.5 font-mono text-xs font-bold text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
+                    {audioSync.detectedPitch
+                      ? `${audioSync.detectedPitch.fullName} · ${audioSync.detectedPitch.frequency.toFixed(1)} Hz`
+                      : "Aguardando som..."}
+                  </span>
+
+                  {/* Top polyphonic chroma notes */}
+                  {audioSync.activeNotes.length > 0 && (
+                    <span className="hidden items-center gap-1 font-mono text-[11px] text-zinc-600 dark:text-zinc-300 sm:inline-flex">
+                      Notas:
+                      {audioSync.activeNotes.map((n) => (
+                        <strong
+                          key={n}
+                          className="rounded bg-emerald-500/15 px-1 text-emerald-700 dark:text-emerald-300"
+                        >
+                          {n}
+                        </strong>
+                      ))}
+                    </span>
+                  )}
+                </div>
+
+                {/* Expected chord & accuracy */}
+                <div className="flex items-center gap-2">
+                  {audioSync.expectedChord ? (
+                    <span className="rounded-lg bg-orange-500/15 px-2 py-0.5 font-mono text-xs font-extrabold text-orange-700 dark:text-orange-300">
+                      Esperado: {audioSync.expectedChord}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-0.5 text-xs font-bold text-white">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Música concluída!
+                    </span>
+                  )}
+
+                  <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                    {audioSync.matchedIndices.size}/{audioSync.timeline.length} (
+                    {audioSync.accuracyPercent}%)
+                  </span>
+                </div>
+              </div>
+
+              {/* Confidence progress bar + compact settings */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-1 items-center gap-2 min-w-[140px]">
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-300/70 dark:bg-zinc-800">
+                    <div
+                      className={`h-full rounded-full transition-all duration-75 ${
+                        audioSync.matchConfidence >= 0.62
+                          ? "bg-emerald-500"
+                          : "bg-orange-500"
+                      }`}
+                      style={{
+                        width: `${Math.round(audioSync.matchConfidence * 100)}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Toque em qualquer acorde para ressincronizar
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {/* Sensitivity cycle */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const order: FollowerSensitivity[] = [
+                        "low",
+                        "medium",
+                        "high",
+                      ];
+                      const next =
+                        order[
+                          (order.indexOf(audioSync.sensitivity) + 1) %
+                            order.length
+                        ];
+                      audioSync.setSensitivity(next);
+                    }}
+                    className="rounded-lg border border-zinc-300 bg-white/80 px-2 py-1 font-semibold text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  >
+                    Sensib.: {SENSITIVITY_LABELS[audioSync.sensitivity]}
+                  </button>
+
+                  {song.capo > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        audioSync.setApplyCapoOffset(!audioSync.applyCapoOffset)
+                      }
+                      className={`rounded-lg border px-2 py-1 font-semibold ${
+                        audioSync.applyCapoOffset
+                          ? "border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          : "border-zinc-300 bg-white/80 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900"
+                      }`}
+                    >
+                      Capo +{song.capo}st:{" "}
+                      {audioSync.applyCapoOffset ? "Sim" : "Não"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      audioSync.setAutoFollowScroll(!audioSync.autoFollowScroll)
+                    }
+                    className={`rounded-lg border px-2 py-1 font-semibold ${
+                      audioSync.autoFollowScroll
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "border-zinc-300 bg-white/80 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900"
+                    }`}
+                  >
+                    Seguir: {audioSync.autoFollowScroll ? "On" : "Off"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={audioSync.resetProgress}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 bg-white/80 px-2 py-1 font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reiniciar
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Playlist context strip when opened from a repertório */}
         {playlistContext && (
           <div className="border-t border-zinc-200/70 bg-orange-500/8 px-4 py-1.5 dark:border-zinc-800/70">
@@ -292,6 +519,12 @@ export function CifraViewerClient({
           semitones={semitones}
           accidentalPreference={accidentalPref}
           fontSizePx={fontSizePx}
+          audioSync={{
+            enabled: audioSync.isListening,
+            activeChordIndex: audioSync.activeChordIndex,
+            matchedIndices: audioSync.matchedIndices,
+            onSelectChord: audioSync.jumpToChord,
+          }}
         />
       </main>
 
@@ -344,15 +577,19 @@ export function CifraViewerClient({
             )}
           </div>
 
-          {/* Row 2: Auto-Scroll + Font Size + Stage Theme */}
+          {/* Row 2: Auto-Scroll + Mic Sync + Font Size + Stage Theme */}
           <div className="flex items-center justify-between gap-2">
             {/* Auto-scroll controls */}
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setIsScrolling((v) => !v)}
-                aria-label={isScrolling ? "Pausar rolagem automática" : "Iniciar rolagem automática"}
-                className={`flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold transition active:scale-95 ${
+                aria-label={
+                  isScrolling
+                    ? "Pausar rolagem automática"
+                    : "Iniciar rolagem automática"
+                }
+                className={`flex h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition active:scale-95 ${
                   isScrolling
                     ? "bg-orange-600 text-white shadow-sm"
                     : "border border-zinc-300 bg-stone-50 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
@@ -361,27 +598,27 @@ export function CifraViewerClient({
                 {isScrolling ? (
                   <>
                     <Pause className="h-4 w-4 fill-current" />
-                    Pausar
+                    <span className="hidden xs:inline sm:inline">Pausar</span>
                   </>
                 ) : (
                   <>
                     <Play className="h-4 w-4 fill-current" />
-                    Rolar
+                    <span className="hidden xs:inline sm:inline">Rolar</span>
                   </>
                 )}
               </button>
 
-              <div className="flex h-11 items-center rounded-xl border border-zinc-300 bg-stone-50 px-1 dark:border-zinc-700 dark:bg-zinc-900">
+              <div className="flex h-11 items-center rounded-xl border border-zinc-300 bg-stone-50 px-0.5 dark:border-zinc-700 dark:bg-zinc-900">
                 <button
                   type="button"
                   onClick={() => setScrollSpeed((s) => Math.max(1, s - 1))}
                   disabled={scrollSpeed <= 1}
                   aria-label="Diminuir velocidade"
-                  className="flex h-9 w-8 items-center justify-center rounded-lg text-zinc-600 disabled:opacity-35 dark:text-zinc-300"
+                  className="flex h-9 w-7 items-center justify-center rounded-lg text-zinc-600 disabled:opacity-35 dark:text-zinc-300"
                 >
                   <Minus className="h-3.5 w-3.5" />
                 </button>
-                <span className="min-w-[28px] text-center font-mono text-xs font-bold">
+                <span className="min-w-[24px] text-center font-mono text-xs font-bold">
                   {scrollSpeed}x
                 </span>
                 <button
@@ -389,21 +626,45 @@ export function CifraViewerClient({
                   onClick={() => setScrollSpeed((s) => Math.min(5, s + 1))}
                   disabled={scrollSpeed >= 5}
                   aria-label="Aumentar velocidade"
-                  className="flex h-9 w-8 items-center justify-center rounded-lg text-zinc-600 disabled:opacity-35 dark:text-zinc-300"
+                  className="flex h-9 w-7 items-center justify-center rounded-lg text-zinc-600 disabled:opacity-35 dark:text-zinc-300"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
 
-            {/* Font size & Theme */}
+            {/* Mic Sync + Font size & Theme */}
             <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={audioSync.toggleListening}
+                disabled={audioSync.isStarting}
+                aria-pressed={audioSync.isListening}
+                aria-label={
+                  audioSync.isListening
+                    ? "Desligar microfone"
+                    : "Ligar reconhecimento de notas"
+                }
+                className={`flex h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition active:scale-95 ${
+                  audioSync.isListening
+                    ? "bg-emerald-600 text-white shadow-sm"
+                    : "border border-zinc-300 bg-stone-50 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                }`}
+              >
+                {audioSync.isListening ? (
+                  <Mic className="h-4 w-4 animate-pulse" />
+                ) : (
+                  <MicOff className="h-4 w-4" />
+                )}
+                <span>{audioSync.isListening ? "On" : "Mic"}</span>
+              </button>
+
               <div className="flex h-11 items-center rounded-xl border border-zinc-300 bg-stone-50 p-0.5 dark:border-zinc-700 dark:bg-zinc-900">
                 <button
                   type="button"
                   onClick={() => setFontSizePx((f) => Math.max(11, f - 1))}
                   aria-label="Diminuir fonte"
-                  className="flex h-full min-w-[38px] items-center justify-center rounded-lg text-xs font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                  className="flex h-full min-w-[36px] items-center justify-center rounded-lg text-xs font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
                 >
                   A-
                 </button>
@@ -411,7 +672,7 @@ export function CifraViewerClient({
                   type="button"
                   onClick={() => setFontSizePx((f) => Math.min(24, f + 1))}
                   aria-label="Aumentar fonte"
-                  className="flex h-full min-w-[38px] items-center justify-center rounded-lg text-sm font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                  className="flex h-full min-w-[36px] items-center justify-center rounded-lg text-sm font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
                 >
                   A+
                 </button>
