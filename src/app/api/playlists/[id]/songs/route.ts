@@ -5,21 +5,30 @@ import {
   reorderPlaylistSongs,
   updatePlaylistSongTranspose,
 } from "@/lib/data/repository";
+import { requireWriteAuth } from "@/lib/security/auth";
+import { validateUuidLike } from "@/lib/security/validation";
 
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const { id: playlistId } = await context.params;
+    if (!validateUuidLike(playlistId)) {
+      return NextResponse.json({ error: "ID inválido." }, { status: 400 });
+    }
+
     const body = (await request.json()) as {
       songId?: string;
       transpose_semitones?: number;
     };
 
-    if (!body.songId) {
+    if (!body.songId || !validateUuidLike(body.songId)) {
       return NextResponse.json(
-        { error: "songId é obrigatório." },
+        { error: "songId inválido ou ausente." },
         { status: 400 }
       );
     }
@@ -44,8 +53,15 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const { id: playlistId } = await context.params;
+    if (!validateUuidLike(playlistId)) {
+      return NextResponse.json({ error: "ID inválido." }, { status: 400 });
+    }
+
     const body = (await request.json()) as {
       songId?: string;
       transpose_semitones?: number;
@@ -53,11 +69,24 @@ export async function PATCH(
     };
 
     if (Array.isArray(body.orderedSongIds)) {
+      if (
+        body.orderedSongIds.length > 500 ||
+        !body.orderedSongIds.every((sid) => validateUuidLike(sid))
+      ) {
+        return NextResponse.json(
+          { error: "Lista de músicas inválida." },
+          { status: 400 }
+        );
+      }
       await reorderPlaylistSongs(playlistId, body.orderedSongIds);
       return NextResponse.json({ ok: true });
     }
 
-    if (body.songId && typeof body.transpose_semitones === "number") {
+    if (
+      body.songId &&
+      validateUuidLike(body.songId) &&
+      typeof body.transpose_semitones === "number"
+    ) {
       await updatePlaylistSongTranspose(
         playlistId,
         body.songId,
@@ -83,14 +112,17 @@ export async function DELETE(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const { id: playlistId } = await context.params;
     const { searchParams } = new URL(request.url);
     const songId = searchParams.get("songId");
 
-    if (!songId) {
+    if (!validateUuidLike(playlistId) || !songId || !validateUuidLike(songId)) {
       return NextResponse.json(
-        { error: "songId é obrigatório." },
+        { error: "Parâmetros inválidos." },
         { status: 400 }
       );
     }

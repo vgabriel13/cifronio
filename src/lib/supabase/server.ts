@@ -12,13 +12,29 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
-let cachedClient: SupabaseClient | null = null;
+export function isSupabaseAdminConfigured(): boolean {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const secretKey = process.env.SUPABASE_SECRET_KEY;
+  return Boolean(
+    url &&
+      secretKey &&
+      url.startsWith("http") &&
+      !secretKey.includes("sua-secret-key")
+  );
+}
 
+let cachedReadClient: SupabaseClient | null = null;
+let cachedAdminClient: SupabaseClient | null = null;
+
+/**
+ * Read-only public client using NEXT_PUBLIC_SUPABASE_ANON_KEY (publishable key).
+ * Subject to read-only RLS policies once migration 003 is applied.
+ */
 export function getSupabaseServerClient(): SupabaseClient | null {
   if (!isSupabaseConfigured()) return null;
-  if (cachedClient) return cachedClient;
+  if (cachedReadClient) return cachedReadClient;
 
-  cachedClient = createClient(
+  cachedReadClient = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
@@ -29,5 +45,30 @@ export function getSupabaseServerClient(): SupabaseClient | null {
     }
   );
 
-  return cachedClient;
+  return cachedReadClient;
+}
+
+/**
+ * Privileged server-only write client using SUPABASE_SECRET_KEY (never exposed to browser).
+ * Falls back to the public client ONLY when SUPABASE_SECRET_KEY is not yet configured.
+ * Callers MUST enforce `requireWriteAuth(request)` before invoking any write repository method.
+ */
+export function getSupabaseAdminClient(): SupabaseClient | null {
+  if (!isSupabaseAdminConfigured()) {
+    return getSupabaseServerClient();
+  }
+  if (cachedAdminClient) return cachedAdminClient;
+
+  cachedAdminClient = createClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SECRET_KEY!,
+    {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    }
+  );
+
+  return cachedAdminClient;
 }

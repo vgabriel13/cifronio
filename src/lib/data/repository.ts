@@ -21,9 +21,11 @@ import {
   type SuggestedSong,
 } from "@/lib/music/harmonicField";
 import {
+  getSupabaseAdminClient,
   getSupabaseServerClient,
   isSupabaseConfigured,
 } from "@/lib/supabase/server";
+import { sanitizeSearchQuery } from "@/lib/security/validation";
 import { createInitialSeedData, type LocalStoreData } from "@/lib/data/seed";
 
 const LOCAL_DATA_FILE = path.join(process.cwd(), ".cifronio-local-data.json");
@@ -117,10 +119,12 @@ export async function listSongsPaginated(
     }
 
     if (q) {
-      const escaped = q.replace(/[%_,]/g, "");
-      req = req.or(
-        `title.ilike.%${escaped}%,artist.ilike.%${escaped}%,genre.ilike.%${escaped}%,original_key.ilike.${escaped}%`
-      );
+      const escaped = sanitizeSearchQuery(q);
+      if (escaped) {
+        req = req.or(
+          `title.ilike.%${escaped}%,artist.ilike.%${escaped}%,genre.ilike.%${escaped}%,original_key.ilike.${escaped}%`
+        );
+      }
     }
 
     const { data, count, error } = await req;
@@ -510,7 +514,7 @@ export interface CreateSongInput {
 export async function createSong(input: CreateSongInput): Promise<Song> {
   const baseSlug = input.slug?.trim() || buildSongSlug(input.artist, input.title);
   const normalizedGenre = normalizeGenre(input.genre);
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     let candidateSlug = baseSlug;
@@ -579,7 +583,7 @@ export async function updateSong(
     capo?: number;
   }
 ): Promise<Song | null> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const payload: Record<string, string | number> = {};
@@ -617,7 +621,7 @@ export async function updateSong(
 }
 
 export async function deleteSong(id: string): Promise<boolean> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const { error } = await supabase.from("songs").delete().eq("id", id);
@@ -737,7 +741,7 @@ export async function createPlaylist(
   name: string,
   description = ""
 ): Promise<Playlist> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const { data, error } = await supabase
@@ -767,7 +771,7 @@ export async function updatePlaylist(
   id: string,
   patch: { name?: string; description?: string }
 ): Promise<Playlist | null> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const updatePayload: Record<string, string> = {};
@@ -797,7 +801,7 @@ export async function updatePlaylist(
 }
 
 export async function deletePlaylist(id: string): Promise<boolean> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const { error } = await supabase.from("playlists").delete().eq("id", id);
@@ -821,7 +825,7 @@ export async function addSongToPlaylist(
   transposeSemitones = 0
 ): Promise<{ alreadyExists: boolean }> {
   const clampedSemitones = Math.max(-11, Math.min(11, transposeSemitones));
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const { data: existing } = await supabase
@@ -897,7 +901,7 @@ export async function updatePlaylistSongTranspose(
   transposeSemitones: number
 ): Promise<boolean> {
   const clamped = Math.max(-11, Math.min(11, transposeSemitones));
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const { error } = await supabase
@@ -924,7 +928,7 @@ export async function reorderPlaylistSongs(
   playlistId: string,
   orderedSongIds: string[]
 ): Promise<boolean> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     for (let idx = 0; idx < orderedSongIds.length; idx++) {
@@ -953,7 +957,7 @@ export async function removeSongFromPlaylist(
   playlistId: string,
   songId: string
 ): Promise<boolean> {
-  const supabase = getSupabaseServerClient();
+  const supabase = getSupabaseAdminClient();
 
   if (supabase) {
     const { error } = await supabase

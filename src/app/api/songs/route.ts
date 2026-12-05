@@ -5,7 +5,11 @@ import {
   getStorageMode,
   listSongsPaginated,
 } from "@/lib/data/repository";
-import type { ContentBlock } from "@/lib/types";
+import { requireWriteAuth } from "@/lib/security/auth";
+import {
+  validateCifraClubUrl,
+  validateContentBlocks,
+} from "@/lib/security/validation";
 
 export async function GET(request: Request) {
   try {
@@ -44,6 +48,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const body = (await request.json()) as {
       title?: string;
@@ -52,31 +59,45 @@ export async function POST(request: Request) {
       original_key?: string;
       capo?: number;
       source_url?: string | null;
-      content_blocks?: ContentBlock[];
+      content_blocks?: unknown;
     };
 
-    if (!body.title?.trim() || !body.artist?.trim()) {
+    const title = (body.title ?? "").trim().slice(0, 160);
+    const artist = (body.artist ?? "").trim().slice(0, 120);
+    const genre = (body.genre ?? "Outros").trim().slice(0, 40);
+    const originalKey = (body.original_key ?? "C").trim().slice(0, 8);
+
+    if (!title || !artist) {
       return NextResponse.json(
         { error: "Título e Artista são obrigatórios." },
         { status: 400 }
       );
     }
 
-    if (!Array.isArray(body.content_blocks) || body.content_blocks.length === 0) {
+    const validatedBlocks = validateContentBlocks(body.content_blocks);
+    if (!validatedBlocks.ok) {
       return NextResponse.json(
-        { error: "A cifra precisa ter pelo menos um bloco de conteúdo." },
+        { error: validatedBlocks.error },
         { status: 400 }
       );
     }
 
+    let safeSourceUrl: string | null = null;
+    if (body.source_url) {
+      const checkUrl = validateCifraClubUrl(body.source_url);
+      if (checkUrl.ok) {
+        safeSourceUrl = checkUrl.normalizedUrl;
+      }
+    }
+
     const song = await createSong({
-      title: body.title,
-      artist: body.artist,
-      genre: body.genre || "Outros",
-      original_key: body.original_key || "C",
+      title,
+      artist,
+      genre,
+      original_key: originalKey,
       capo: body.capo ?? 0,
-      source_url: body.source_url ?? null,
-      content_blocks: body.content_blocks,
+      source_url: safeSourceUrl,
+      content_blocks: validatedBlocks.blocks,
     });
 
     return NextResponse.json({ song }, { status: 201 });

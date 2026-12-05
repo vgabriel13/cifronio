@@ -4,6 +4,7 @@ import {
   getStorageMode,
   listPlaylists,
 } from "@/lib/data/repository";
+import { requireWriteAuth } from "@/lib/security/auth";
 
 export async function GET() {
   try {
@@ -19,20 +20,26 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const body = (await request.json()) as {
       name?: string;
       description?: string;
     };
 
-    if (!body.name?.trim()) {
+    const name = (body.name ?? "").trim().slice(0, 100);
+    const description = (body.description ?? "").trim().slice(0, 300);
+
+    if (!name) {
       return NextResponse.json(
         { error: "O nome do repertório é obrigatório." },
         { status: 400 }
       );
     }
 
-    const playlist = await createPlaylist(body.name, body.description ?? "");
+    const playlist = await createPlaylist(name, description);
     return NextResponse.json({ playlist }, { status: 201 });
   } catch (err) {
     console.error("[POST /api/playlists]", err);

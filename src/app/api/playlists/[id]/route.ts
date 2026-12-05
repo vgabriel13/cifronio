@@ -4,6 +4,8 @@ import {
   getPlaylistWithSongs,
   updatePlaylist,
 } from "@/lib/data/repository";
+import { requireWriteAuth } from "@/lib/security/auth";
+import { validateUuidLike } from "@/lib/security/validation";
 
 export async function GET(
   _request: Request,
@@ -11,6 +13,9 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
+    if (!validateUuidLike(id)) {
+      return NextResponse.json({ error: "ID inválido." }, { status: 400 });
+    }
     const playlist = await getPlaylistWithSongs(id);
     if (!playlist) {
       return NextResponse.json(
@@ -32,13 +37,22 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const { id } = await context.params;
+    if (!validateUuidLike(id)) {
+      return NextResponse.json({ error: "ID inválido." }, { status: 400 });
+    }
     const body = (await request.json()) as {
       name?: string;
       description?: string;
     };
-    const updated = await updatePlaylist(id, body);
+    const updated = await updatePlaylist(id, {
+      name: body.name?.slice(0, 100),
+      description: body.description?.slice(0, 300),
+    });
     if (!updated) {
       return NextResponse.json(
         { error: "Repertório não encontrado." },
@@ -56,11 +70,17 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireWriteAuth(request);
+  if (authError) return authError;
+
   try {
     const { id } = await context.params;
+    if (!validateUuidLike(id)) {
+      return NextResponse.json({ error: "ID inválido." }, { status: 400 });
+    }
     await deletePlaylist(id);
     return NextResponse.json({ ok: true });
   } catch (err) {
