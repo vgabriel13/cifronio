@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "next lint",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "import:pilot": "esbuild scripts/import-batch.ts --bundle --platform=node --packages=external --outfile=.tmp-import-batch.cjs && node .tmp-import-batch.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.4",

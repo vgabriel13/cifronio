@@ -15,6 +15,8 @@
 *.pem
 .playwright-mcp/
 .cifronio-local-data.json
+.import-checkpoint.json
+.tmp-import-batch.cjs
 
 # debug
 npm-debug.log*
