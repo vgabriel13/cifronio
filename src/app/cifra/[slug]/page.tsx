@@ -3,7 +3,9 @@ import { CifraViewerClient } from "@/components/CifraViewerClient";
 import {
   getPlaylistWithSongs,
   getSongBySlug,
+  getSongCompanionData,
 } from "@/lib/data/repository";
+import type { SongNavMode } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -12,10 +14,14 @@ export default async function CifraPage({
   searchParams,
 }: {
   params: Promise<{ slug: string }>;
-  searchParams: Promise<{ playlist?: string }>;
+  searchParams: Promise<{
+    playlist?: string;
+    artist?: string;
+    genre?: string;
+  }>;
 }) {
   const { slug } = await params;
-  const { playlist: playlistId } = await searchParams;
+  const { playlist: playlistId, artist, genre } = await searchParams;
 
   const song = await getSongBySlug(slug);
   if (!song) {
@@ -28,19 +34,43 @@ export default async function CifraPage({
     savedSemitones: number;
   } | null = null;
 
+  let loadedPlaylist: Awaited<ReturnType<typeof getPlaylistWithSongs>> = null;
   if (playlistId) {
-    const playlist = await getPlaylistWithSongs(playlistId);
-    if (playlist) {
-      const idx = playlist.songs.findIndex((item) => item.song_id === song.id);
+    loadedPlaylist = await getPlaylistWithSongs(playlistId);
+    if (loadedPlaylist) {
+      const idx = loadedPlaylist.songs.findIndex(
+        (item) => item.song_id === song.id
+      );
       if (idx !== -1) {
         playlistContext = {
-          playlist,
+          playlist: loadedPlaylist,
           currentIndex: idx,
-          savedSemitones: playlist.songs[idx].transpose_semitones,
+          savedSemitones: loadedPlaylist.songs[idx].transpose_semitones,
         };
       }
     }
   }
 
-  return <CifraViewerClient song={song} playlistContext={playlistContext} />;
+  const preferredMode: SongNavMode | null = playlistId
+    ? "playlist"
+    : artist
+      ? "artist"
+      : genre
+        ? "genre"
+        : null;
+
+  const companion = await getSongCompanionData(song, {
+    playlist: loadedPlaylist,
+    preferredMode,
+  });
+
+  return (
+    <CifraViewerClient
+      song={song}
+      playlistContext={playlistContext}
+      suggestions={companion.suggestions}
+      navQueues={companion.queues}
+      initialNavMode={companion.defaultNavMode}
+    />
+  );
 }

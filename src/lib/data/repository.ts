@@ -9,10 +9,17 @@ import type {
   PlaylistSongItem,
   PlaylistWithSongs,
   Song,
+  SongNavMode,
+  SongNavQueue,
   SongSummary,
 } from "@/lib/types";
 import { buildSongSlug } from "@/lib/slug";
 import { normalizeGenre } from "@/lib/music/genres";
+import {
+  getEquivalentHarmonicFieldKeys,
+  rankRelatedSongs,
+  type SuggestedSong,
+} from "@/lib/music/harmonicField";
 import {
   getSupabaseServerClient,
   isSupabaseConfigured,
@@ -233,6 +240,210 @@ export async function getCatalogFacets(): Promise<CatalogFacets> {
     totalSongs: pairs.length,
     genres,
     artistsByGenre,
+  };
+}
+
+function buildNavQueueFromList(
+  mode: "artist" | "genre",
+  label: string,
+  list: SongSummary[],
+  currentSongId: string,
+  queryParam: string
+): SongNavQueue | null {
+  if (list.length <= 1) return null;
+  const idx = list.findIndex((s) => s.id === currentSongId);
+  if (idx === -1) return null;
+
+  const prevSong = idx > 0 ? list[idx - 1] : null;
+  const nextSong = idx < list.length - 1 ? list[idx + 1] : null;
+
+  return {
+    mode,
+    label,
+    currentIndex: idx,
+    total: list.length,
+    prev: prevSong
+      ? {
+          slug: prevSong.slug,
+          title: prevSong.title,
+          artist: prevSong.artist,
+          original_key: prevSong.original_key,
+          href: `/cifra/${prevSong.slug}?${queryParam}`,
+        }
+      : null,
+    next: nextSong
+      ? {
+          slug: nextSong.slug,
+          title: nextSong.title,
+          artist: nextSong.artist,
+          original_key: nextSong.original_key,
+          href: `/cifra/${nextSong.slug}?${queryParam}`,
+        }
+      : null,
+  };
+}
+
+export interface SongCompanionData {
+  suggestions: SuggestedSong[];
+  queues: Partial<Record<SongNavMode, SongNavQueue>>;
+  defaultNavMode: SongNavMode | null;
+}
+
+/**
+ * Fetches lightweight SongSummary slices (never content_blocks) to power:
+ * 1. End-of-song smart suggestions (same artist / same genre / same harmonic field)
+ * 2. Continuous prev/next passing queues within the same Artist, Genre, or Playlist.
+ */
+export async function getSongCompanionData(
+  song: Song,
+  options?: {
+    playlist?: PlaylistWithSongs | null;
+    preferredMode?: SongNavMode | null;
+  }
+): Promise<SongCompanionData> {
+  const supabase = getSupabaseServerClient();
+  const normalizedGenre = normalizeGenre(song.genre);
+  const equivalentKeys = getEquivalentHarmonicFieldKeys(song.original_key);
+
+  let sameArtistSongs: SongSummary[] = [];
+  let sameGenreSongs: SongSummary[] = [];
+  let sameHarmonicSongs: SongSummary[] = [];
+
+  if (supabase) {
+    const [artistRes, genreRes, keyRes] = await Promise.all([
+      supabase
+        .from("songs")
+        .select(SONG_SUMMARY_COLUMNS)
+        .ilike("artist", song.artist)
+        .order("title", { ascending: true })
+        .limit(200),
+      supabase
+        .from("songs")
+        .select(SONG_SUMMARY_COLUMNS)
+        .ilike("genre", normalizedGenre)
+        .order("artist", { ascending: true })
+        .order("title", { ascending: true })
+        .limit(400),
+      equivalentKeys.length > 0
+        ? supabase
+            .from("songs")
+            .select(SONG_SUMMARY_COLUMNS)
+            .in("original_key", equivalentKeys)
+            .order("created_at", { ascending: false })
+            .limit(80)
+        : Promise.resolve({ data: [] as SongSummary[], error: null }),
+    ]);
+
+    sameArtistSongs = ((artistRes.data ?? []) as SongSummary[]).map(toSongSummary);
+    sameGenreSongs = ((genreRes.data ?? []) as SongSummary[]).map(toSongSummary);
+    sameHarmonicSongs = ((keyRes.data ?? []) as SongSummary[]).map(toSongSummary);
+  } else {
+    const all = readLocalStore().songs.map(toSongSummary);
+    const aLower = song.artist.trim().toLowerCase();
+    const gLower = normalizedGenre.toLowerCase();
+    const keySet = new Set(equivalentKeys.map((k) => k.toLowerCase()));
+
+    sameArtistSongs = all
+      .filter((s) => s.artist.trim().toLowerCase() === aLower)
+      .sort((a, b) => a.title.localeCompare(b.title, "pt-BR"));
+
+    sameGenreSongs = all
+      .filter((s) => s.genre.toLowerCase() === gLower)
+      .sort((a, b) => {
+        const cmp = a.artist.localeCompare(b.artist, "pt-BR");
+        return cmp !== 0 ? cmp : a.title.localeCompare(b.title, "pt-BR");
+      });
+
+    sameHarmonicSongs = all.filter((s) =>
+      keySet.has(s.original_key.trim().toLowerCase())
+    );
+  }
+
+  // Merge unique candidates for suggestion ranking
+  const candidateMap = new Map<string, SongSummary>();
+  for (const list of [sameArtistSongs, sameGenreSongs, sameHarmonicSongs]) {
+    for (const item of list) {
+      if (item.id !== song.id && !candidateMap.has(item.id)) {
+        candidateMap.set(item.id, item);
+      }
+    }
+  }
+
+  const suggestions = rankRelatedSongs(
+    toSongSummary(song),
+    Array.from(candidateMap.values()),
+    8
+  );
+
+  // Build available continuous navigation queues
+  const queues: Partial<Record<SongNavMode, SongNavQueue>> = {};
+
+  if (options?.playlist && options.playlist.songs.length > 1) {
+    const pl = options.playlist;
+    const plIdx = pl.songs.findIndex((it) => it.song_id === song.id);
+    if (plIdx !== -1) {
+      const prevIt = plIdx > 0 ? pl.songs[plIdx - 1] : null;
+      const nextIt = plIdx < pl.songs.length - 1 ? pl.songs[plIdx + 1] : null;
+      queues.playlist = {
+        mode: "playlist",
+        label: pl.name,
+        currentIndex: plIdx,
+        total: pl.songs.length,
+        prev: prevIt
+          ? {
+              slug: prevIt.song.slug,
+              title: prevIt.song.title,
+              artist: prevIt.song.artist,
+              original_key: prevIt.song.original_key,
+              href: `/cifra/${prevIt.song.slug}?playlist=${pl.id}`,
+            }
+          : null,
+        next: nextIt
+          ? {
+              slug: nextIt.song.slug,
+              title: nextIt.song.title,
+              artist: nextIt.song.artist,
+              original_key: nextIt.song.original_key,
+              href: `/cifra/${nextIt.song.slug}?playlist=${pl.id}`,
+            }
+          : null,
+      };
+    }
+  }
+
+  const artistQueue = buildNavQueueFromList(
+    "artist",
+    song.artist,
+    sameArtistSongs,
+    song.id,
+    `artist=${encodeURIComponent(song.artist)}`
+  );
+  if (artistQueue) queues.artist = artistQueue;
+
+  const genreQueue = buildNavQueueFromList(
+    "genre",
+    normalizedGenre,
+    sameGenreSongs,
+    song.id,
+    `genre=${encodeURIComponent(normalizedGenre)}`
+  );
+  if (genreQueue) queues.genre = genreQueue;
+
+  let defaultNavMode: SongNavMode | null = null;
+  if (options?.preferredMode && queues[options.preferredMode]) {
+    defaultNavMode = options.preferredMode;
+  } else if (queues.playlist) {
+    defaultNavMode = "playlist";
+  } else if (queues.artist) {
+    defaultNavMode = "artist";
+  } else if (queues.genre) {
+    defaultNavMode = "genre";
+  }
+
+  return {
+    suggestions,
+    queues,
+    defaultNavMode,
   };
 }
 

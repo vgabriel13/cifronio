@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ChevronLeft,
@@ -22,11 +23,18 @@ import {
   AlertCircle,
   CheckCircle2,
   WrapText,
+  Sparkles,
+  User,
+  Tag,
+  ListMusic,
+  Music2,
 } from "lucide-react";
 import type {
   AccidentalPreference,
   PlaylistWithSongs,
   Song,
+  SongNavMode,
+  SongNavQueue,
 } from "@/lib/types";
 import { ChordSheetRenderer } from "@/components/ChordSheetRenderer";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
@@ -34,6 +42,10 @@ import { useTheme } from "@/components/ThemeProvider";
 import { useChordAudioSync } from "@/hooks/useChordAudioSync";
 import { useViewportProfile } from "@/hooks/useViewportProfile";
 import type { FollowerSensitivity } from "@/lib/audio/chordFollower";
+import {
+  parseSongHarmonicField,
+  type SuggestedSong,
+} from "@/lib/music/harmonicField";
 import {
   formatSemitoneDelta,
   inferAccidentalPreference,
@@ -47,6 +59,9 @@ interface CifraViewerClientProps {
     currentIndex: number;
     savedSemitones: number;
   } | null;
+  suggestions?: SuggestedSong[];
+  navQueues?: Partial<Record<SongNavMode, SongNavQueue>>;
+  initialNavMode?: SongNavMode | null;
 }
 
 const SPEED_PX_PER_SEC: Record<number, number> = {
@@ -66,7 +81,11 @@ const SENSITIVITY_LABELS: Record<FollowerSensitivity, string> = {
 export function CifraViewerClient({
   song,
   playlistContext,
+  suggestions = [],
+  navQueues = {},
+  initialNavMode = null,
 }: CifraViewerClientProps) {
+  const router = useRouter();
   const { theme, toggleTheme } = useTheme();
   const viewport = useViewportProfile();
 
@@ -80,6 +99,12 @@ export function CifraViewerClient({
   const [fontSizePx, setFontSizePx] = useState<number>(14);
   const [userFontOverride, setUserFontOverride] = useState<boolean>(false);
   const [wrapToFit, setWrapToFit] = useState<boolean>(true);
+  const [activeNavMode, setActiveNavMode] = useState<SongNavMode | null>(
+    initialNavMode
+  );
+  const [suggestionFilter, setSuggestionFilter] = useState<
+    "all" | "harmonic" | "artist" | "genre"
+  >("all");
 
   // Automatically adapt font size to detected viewport tier until user manually adjusts A-/A+
   useEffect(() => {
@@ -106,16 +131,18 @@ export function CifraViewerClient({
     accidentalPreference: accidentalPref,
   });
 
-  // Reset state if navigating between songs in a playlist
+  // Reset state if navigating between songs in a queue
   useEffect(() => {
     const nextSemi = playlistContext?.savedSemitones ?? 0;
     setSemitones(nextSemi);
     setSavedPlaylistSemitones(nextSemi);
     setAccidentalPref(inferAccidentalPreference(song.original_key));
+    setActiveNavMode(initialNavMode);
+    setSuggestionFilter("all");
     setIsScrolling(false);
     audioSync.stopListening();
     window.scrollTo({ top: 0, behavior: "instant" });
-  }, [song.id, song.original_key, playlistContext?.savedSemitones]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [song.id, song.original_key, playlistContext?.savedSemitones, initialNavMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Pause manual auto-scroll if audio sync auto-follow is turned on
   useEffect(() => {
@@ -196,23 +223,70 @@ export function CifraViewerClient({
     }
   };
 
-  const prevItem =
-    playlistContext && playlistContext.currentIndex > 0
-      ? playlistContext.playlist.songs[playlistContext.currentIndex - 1]
-      : null;
+  const availableNavModes = useMemo(() => {
+    const modes: SongNavMode[] = [];
+    if (navQueues.playlist) modes.push("playlist");
+    if (navQueues.artist) modes.push("artist");
+    if (navQueues.genre) modes.push("genre");
+    return modes;
+  }, [navQueues]);
 
-  const nextItem =
-    playlistContext &&
-    playlistContext.currentIndex < playlistContext.playlist.songs.length - 1
-      ? playlistContext.playlist.songs[playlistContext.currentIndex + 1]
-      : null;
+  const activeQueue: SongNavQueue | null =
+    (activeNavMode && navQueues[activeNavMode]) ||
+    (availableNavModes.length > 0 ? navQueues[availableNavModes[0]] ?? null : null);
+
+  // Keyboard navigation (Left/Right arrows) to pass songs hands-free
+  useEffect(() => {
+    if (!activeQueue) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === "ArrowLeft" && activeQueue.prev) {
+        router.push(activeQueue.prev.href);
+      } else if (e.key === "ArrowRight" && activeQueue.next) {
+        router.push(activeQueue.next.href);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeQueue, router]);
+
+  const currentHarmonicField = useMemo(
+    () => parseSongHarmonicField(currentKey),
+    [currentKey]
+  );
+
+  const filteredSuggestions = useMemo(() => {
+    if (suggestionFilter === "all") return suggestions.slice(0, 6);
+    if (suggestionFilter === "harmonic") {
+      return suggestions.filter((s) =>
+        s.reasons.includes("same_harmonic_field")
+      );
+    }
+    if (suggestionFilter === "artist") {
+      return suggestions.filter((s) => s.reasons.includes("same_artist"));
+    }
+    return suggestions.filter((s) => s.reasons.includes("same_genre"));
+  }, [suggestions, suggestionFilter]);
 
   const backHref = playlistContext
     ? `/repertorios/${playlistContext.playlist.id}`
-    : "/";
+    : activeNavMode === "artist"
+      ? `/?artist=${encodeURIComponent(song.artist)}`
+      : activeNavMode === "genre"
+        ? `/?genre=${encodeURIComponent(song.genre)}`
+        : "/";
 
   return (
-    <div className="min-h-dvh pb-52">
+    <div className="min-h-dvh pb-64">
       {/* Compact Sticky Header */}
       <header className="sticky top-0 z-30 border-b border-zinc-200/80 bg-stone-50/95 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/95">
         <div className="mx-auto flex max-w-3xl items-center justify-between gap-2 px-3 py-2.5">
@@ -543,6 +617,104 @@ export function CifraViewerClient({
             onSelectChord: audioSync.jumpToChord,
           }}
         />
+
+        {/* End-of-Song Smart Suggestions (Same Harmonic Field / Artist / Genre) */}
+        {suggestions.length > 0 && (
+          <section className="mt-8 border-t border-zinc-200 pt-6 pb-4 dark:border-zinc-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-bold">
+                  <Sparkles className="h-4 w-4 text-orange-500" />
+                  Próxima cifra sugerida
+                </h2>
+                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                  Sugestões compatíveis para emendar na roda
+                  {currentHarmonicField
+                    ? ` · Campo harmônico ${currentHarmonicField.fieldLabel}`
+                    : ""}
+                </p>
+              </div>
+            </div>
+
+            {/* Quick Suggestion Filter Pills */}
+            <div className="cifra-scroll mt-3 flex items-center gap-1.5 overflow-x-auto pb-1">
+              {[
+                { id: "all" as const, label: "Melhores" },
+                { id: "harmonic" as const, label: "Mesmo Campo" },
+                { id: "artist" as const, label: "Mesmo Artista" },
+                { id: "genre" as const, label: "Mesmo Gênero" },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSuggestionFilter(tab.id)}
+                  className={`min-h-[34px] shrink-0 rounded-full px-3 text-xs font-semibold transition ${
+                    suggestionFilter === tab.id
+                      ? "bg-orange-600 text-white shadow-xs"
+                      : "border border-zinc-200 bg-white text-zinc-600 hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {filteredSuggestions.length === 0 ? (
+              <p className="mt-3 rounded-xl border border-dashed border-zinc-300 p-4 text-center text-xs text-zinc-500 dark:border-zinc-800">
+                Nenhuma sugestão exata para este filtro. Tente &ldquo;Melhores&rdquo;.
+              </p>
+            ) : (
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {filteredSuggestions.map((item) => {
+                  const href = item.reasons.includes("same_artist")
+                    ? `/cifra/${item.song.slug}?artist=${encodeURIComponent(item.song.artist)}`
+                    : `/cifra/${item.song.slug}?genre=${encodeURIComponent(item.song.genre)}`;
+
+                  return (
+                    <Link
+                      key={item.song.id}
+                      href={href}
+                      className="flex min-h-[68px] items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-3 shadow-xs transition hover:border-orange-500/50 active:scale-[0.99] dark:border-zinc-800 dark:bg-zinc-900/70"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-500/12 font-mono text-xs font-extrabold text-orange-600 dark:text-orange-400">
+                          {item.song.original_key}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-bold">
+                            {item.song.title}
+                          </p>
+                          <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                            {item.song.artist}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {item.reasons.includes("same_harmonic_field") && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                <Music2 className="h-2.5 w-2.5" />
+                                Campo {item.harmonicFieldLabel}
+                              </span>
+                            )}
+                            {item.reasons.includes("same_artist") && (
+                              <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-bold text-blue-700 dark:text-blue-300">
+                                Mesmo artista
+                              </span>
+                            )}
+                            {item.reasons.includes("same_genre") && (
+                              <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                                {item.song.genre}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400" />
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
       </main>
 
       {/* Floating Fixed Bottom Stage Dock */}
@@ -741,40 +913,82 @@ export function CifraViewerClient({
             </div>
           </div>
 
-          {/* Row 3 (Optional): Playlist Prev / Next Bar */}
-          {playlistContext && (
-            <div className="grid grid-cols-2 gap-2 border-t border-zinc-200 pt-2 dark:border-zinc-800">
-              {prevItem ? (
-                <Link
-                  href={`/cifra/${prevItem.song.slug}?playlist=${playlistContext.playlist.id}`}
-                  className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-zinc-100 px-3 text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  <ChevronLeft className="h-4 w-4 shrink-0 text-orange-500" />
-                  <span className="truncate">
-                    Anterior: {prevItem.song.title}
-                  </span>
-                </Link>
-              ) : (
-                <div className="flex min-h-[44px] items-center justify-center rounded-xl bg-zinc-100/40 px-3 text-xs text-zinc-400 dark:bg-zinc-900/40">
-                  Início do repertório
+          {/* Row 3: Continuous Song Passing Bar (Repertório / Artista / Gênero) */}
+          {activeQueue && (
+            <div className="space-y-1.5 border-t border-zinc-200 pt-2 dark:border-zinc-800">
+              {/* Compact queue scope switcher so user never needs to return to home menus */}
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-1 overflow-x-auto">
+                  {availableNavModes.map((m) => {
+                    const isSelected = activeQueue.mode === m;
+                    const Icon =
+                      m === "playlist"
+                        ? ListMusic
+                        : m === "artist"
+                          ? User
+                          : Tag;
+                    const modeText =
+                      m === "playlist"
+                        ? "Repertório"
+                        : m === "artist"
+                          ? "Artista"
+                          : "Gênero";
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setActiveNavMode(m)}
+                        className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 font-semibold transition ${
+                          isSelected
+                            ? "bg-orange-500/15 text-orange-700 dark:text-orange-300"
+                            : "text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                        }`}
+                      >
+                        <Icon className="h-3 w-3" />
+                        {modeText}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
+                <span className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {activeQueue.label} ({activeQueue.currentIndex + 1}/
+                  {activeQueue.total})
+                </span>
+              </div>
 
-              {nextItem ? (
-                <Link
-                  href={`/cifra/${nextItem.song.slug}?playlist=${playlistContext.playlist.id}`}
-                  className="flex min-h-[44px] items-center justify-end gap-1.5 rounded-xl bg-zinc-100 px-3 text-right text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  <span className="truncate">
-                    Próxima: {nextItem.song.title}
-                  </span>
-                  <ChevronRight className="h-4 w-4 shrink-0 text-orange-500" />
-                </Link>
-              ) : (
-                <div className="flex min-h-[44px] items-center justify-center rounded-xl bg-zinc-100/40 px-3 text-xs text-zinc-400 dark:bg-zinc-900/40">
-                  Fim do repertório
-                </div>
-              )}
+              <div className="grid grid-cols-2 gap-2">
+                {activeQueue.prev ? (
+                  <Link
+                    href={activeQueue.prev.href}
+                    className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-zinc-100 px-2.5 text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 active:scale-[0.99] dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <ChevronLeft className="h-4 w-4 shrink-0 text-orange-500" />
+                    <span className="truncate">
+                      {activeQueue.prev.title}
+                    </span>
+                  </Link>
+                ) : (
+                  <div className="flex min-h-[44px] items-center justify-center rounded-xl bg-zinc-100/40 px-2.5 text-xs text-zinc-400 dark:bg-zinc-900/40">
+                    Início ({activeQueue.label})
+                  </div>
+                )}
+
+                {activeQueue.next ? (
+                  <Link
+                    href={activeQueue.next.href}
+                    className="flex min-h-[44px] items-center justify-end gap-1.5 rounded-xl bg-zinc-100 px-2.5 text-right text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 active:scale-[0.99] dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <span className="truncate">
+                      {activeQueue.next.title}
+                    </span>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-orange-500" />
+                  </Link>
+                ) : (
+                  <div className="flex min-h-[44px] items-center justify-center rounded-xl bg-zinc-100/40 px-2.5 text-xs text-zinc-400 dark:bg-zinc-900/40">
+                    Fim ({activeQueue.label})
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

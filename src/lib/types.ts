@@ -62,6 +62,25 @@ export interface PaginatedSongsResult {
   hasMore: boolean;
 }
 
+export type SongNavMode = "playlist" | "artist" | "genre";
+
+export interface SongNavNeighborItem {
+  slug: string;
+  title: string;
+  artist: string;
+  original_key: string;
+  href: string;
+}
+
+export interface SongNavQueue {
+  mode: SongNavMode;
+  label: string;
+  currentIndex: number;
+  total: number;
+  prev: SongNavNeighborItem | null;
+  next: SongNavNeighborItem | null;
+}
+
 export interface Playlist {
   id: string;
   name: string;

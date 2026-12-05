@@ -241,13 +241,23 @@ export function CatalogClient({
     setTimeout(() => setToast(null), 2600);
   };
 
+  const buildSongHref = (slug: string) => {
+    if (selectedArtist !== "Todos") {
+      return `/cifra/${slug}?artist=${encodeURIComponent(selectedArtist)}`;
+    }
+    if (selectedGenre !== "Todos") {
+      return `/cifra/${slug}?genre=${encodeURIComponent(selectedGenre)}`;
+    }
+    return `/cifra/${slug}`;
+  };
+
   const renderSongCard = (song: SongSummary) => (
     <div
       key={song.id}
       className="flex min-h-[72px] items-center justify-between gap-2 rounded-2xl border border-zinc-200/90 bg-white p-2 pl-4 shadow-xs transition hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900/70"
     >
       <Link
-        href={`/cifra/${song.slug}`}
+        href={buildSongHref(song.slug)}
         className="flex min-h-[56px] min-w-0 flex-1 items-center gap-3 py-1"
       >
         <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-orange-500/12 font-mono text-sm font-extrabold text-orange-600 dark:text-orange-400">
