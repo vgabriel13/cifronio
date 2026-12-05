@@ -17,7 +17,7 @@ export default async function RepertorioDetailPage({
   const { id } = await params;
   const [playlist, allSongs] = await Promise.all([
     getPlaylistWithSongs(id),
-    listSongs(),
+    listSongs({ limit: 200 }),
   ]);
 
   if (!playlist) {

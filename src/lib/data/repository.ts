@@ -2,11 +2,14 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import type {
+  CatalogFacets,
   ContentBlock,
+  PaginatedSongsResult,
   Playlist,
   PlaylistSongItem,
   PlaylistWithSongs,
   Song,
+  SongSummary,
 } from "@/lib/types";
 import { buildSongSlug } from "@/lib/slug";
 import { normalizeGenre } from "@/lib/music/genres";
@@ -52,15 +55,33 @@ function writeLocalStore(data: LocalStoreData): void {
   }
 }
 
+const SONG_SUMMARY_COLUMNS =
+  "id, slug, title, artist, genre, original_key, capo, created_at";
+
+function toSongSummary(song: Partial<Song> & { id: string; slug: string; title: string; artist: string }): SongSummary {
+  return {
+    id: song.id,
+    slug: song.slug,
+    title: song.title,
+    artist: song.artist,
+    genre: normalizeGenre(song.genre),
+    original_key: song.original_key || "C",
+    capo: Number(song.capo ?? 0),
+    created_at: song.created_at || new Date().toISOString(),
+  };
+}
+
 export interface SongFilterOptions {
   q?: string;
   genre?: string;
   artist?: string;
+  limit?: number;
+  offset?: number;
 }
 
-export async function listSongs(
+export async function listSongsPaginated(
   queryOrFilter?: string | SongFilterOptions
-): Promise<Song[]> {
+): Promise<PaginatedSongsResult> {
   const supabase = getSupabaseServerClient();
   const filter: SongFilterOptions =
     typeof queryOrFilter === "string"
@@ -70,12 +91,15 @@ export async function listSongs(
   const q = filter.q?.trim() ?? "";
   const genre = filter.genre?.trim() ?? "";
   const artist = filter.artist?.trim() ?? "";
+  const limit = Math.max(1, Math.min(200, Number(filter.limit) || 60));
+  const offset = Math.max(0, Number(filter.offset) || 0);
 
   if (supabase) {
     let req = supabase
       .from("songs")
-      .select("*")
-      .order("created_at", { ascending: false });
+      .select(SONG_SUMMARY_COLUMNS, { count: "exact" })
+      .order("created_at", { ascending: false })
+      .range(offset, offset + limit - 1);
 
     if (genre && genre !== "Todos") {
       req = req.ilike("genre", genre);
@@ -92,17 +116,24 @@ export async function listSongs(
       );
     }
 
-    const { data, error } = await req;
+    const { data, count, error } = await req;
     if (error) throw new Error(error.message);
-    return ((data ?? []) as Song[]).map((s) => ({
-      ...s,
-      genre: normalizeGenre(s.genre),
-    }));
+
+    const rows = ((data ?? []) as SongSummary[]).map((s) => toSongSummary(s));
+    const total = count ?? rows.length;
+
+    return {
+      songs: rows,
+      total,
+      limit,
+      offset,
+      hasMore: offset + rows.length < total,
+    };
   }
 
   const store = readLocalStore();
   let songs = [...store.songs]
-    .map((s) => ({ ...s, genre: normalizeGenre(s.genre) }))
+    .map((s) => toSongSummary(s))
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
   if (genre && genre !== "Todos") {
@@ -127,7 +158,82 @@ export async function listSongs(
     );
   }
 
-  return songs;
+  const total = songs.length;
+  const page = songs.slice(offset, offset + limit);
+
+  return {
+    songs: page,
+    total,
+    limit,
+    offset,
+    hasMore: offset + page.length < total,
+  };
+}
+
+export async function listSongs(
+  queryOrFilter?: string | SongFilterOptions
+): Promise<SongSummary[]> {
+  const result = await listSongsPaginated(queryOrFilter);
+  return result.songs;
+}
+
+/**
+ * Fetches lightweight (genre, artist) tuples only—never content_blocks—to build
+ * genre and artist filter chips cleanly even with thousands of songs.
+ */
+export async function getCatalogFacets(): Promise<CatalogFacets> {
+  const supabase = getSupabaseServerClient();
+  let pairs: Array<{ genre: string; artist: string }> = [];
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("songs")
+      .select("genre, artist");
+
+    if (error) throw new Error(error.message);
+    pairs = (data ?? []).map((row: { genre?: string; artist?: string }) => ({
+      genre: normalizeGenre(row.genre),
+      artist: (row.artist ?? "Artista Desconhecido").trim(),
+    }));
+  } else {
+    const store = readLocalStore();
+    pairs = store.songs.map((s) => ({
+      genre: normalizeGenre(s.genre),
+      artist: s.artist.trim(),
+    }));
+  }
+
+  const genreMap = new Map<string, number>();
+  const artistGenreMap = new Map<string, { artist: string; genre: string; count: number }>();
+
+  for (const p of pairs) {
+    genreMap.set(p.genre, (genreMap.get(p.genre) ?? 0) + 1);
+    const key = `${p.genre.toLowerCase()}::${p.artist.toLowerCase()}`;
+    const existing = artistGenreMap.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      artistGenreMap.set(key, { artist: p.artist, genre: p.genre, count: 1 });
+    }
+  }
+
+  const genres = Array.from(genreMap.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) =>
+      b.count !== a.count ? b.count - a.count : a.name.localeCompare(b.name, "pt-BR")
+    );
+
+  const artistsByGenre = Array.from(artistGenreMap.values()).sort((a, b) =>
+    b.count !== a.count
+      ? b.count - a.count
+      : a.artist.localeCompare(b.artist, "pt-BR")
+  );
+
+  return {
+    totalSongs: pairs.length,
+    genres,
+    artistsByGenre,
+  };
 }
 
 export async function getSongBySlug(slug: string): Promise<Song | null> {
@@ -353,7 +459,9 @@ export async function getPlaylistWithSongs(
 
     const { data: items, error: iErr } = await supabase
       .from("playlist_songs")
-      .select("id, playlist_id, song_id, transpose_semitones, position, song:songs(*)")
+      .select(
+        `id, playlist_id, song_id, transpose_semitones, position, song:songs(${SONG_SUMMARY_COLUMNS})`
+      )
       .eq("playlist_id", id)
       .order("position", { ascending: true });
 
@@ -367,7 +475,7 @@ export async function getPlaylistWithSongs(
         song_id: String(row.song_id),
         transpose_semitones: Number(row.transpose_semitones ?? 0),
         position: Number(row.position ?? 0),
-        song: row.song as Song,
+        song: toSongSummary(row.song as SongSummary),
       }));
 
     return {
@@ -391,7 +499,7 @@ export async function getPlaylistWithSongs(
       song_id: ps.song_id,
       transpose_semitones: ps.transpose_semitones,
       position: ps.position,
-      song: songsById.get(ps.song_id)!,
+      song: toSongSummary(songsById.get(ps.song_id)!),
     }));
 
   return {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Search,
@@ -13,12 +13,20 @@ import {
   Tag,
   User,
   LayoutList,
+  Loader2,
+  ChevronDown,
 } from "lucide-react";
-import type { Playlist, Song } from "@/lib/types";
+import type {
+  CatalogFacets,
+  PaginatedSongsResult,
+  Playlist,
+  SongSummary,
+} from "@/lib/types";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
 
 interface CatalogClientProps {
-  initialSongs: Song[];
+  initialPage: PaginatedSongsResult;
+  facets: CatalogFacets;
   initialPlaylists: Playlist[];
   initialGenre?: string;
   initialArtist?: string;
@@ -26,8 +34,11 @@ interface CatalogClientProps {
 
 type GroupMode = "flat" | "artist" | "genre";
 
+const PAGE_SIZE = 60;
+
 export function CatalogClient({
-  initialSongs,
+  initialPage,
+  facets,
   initialPlaylists,
   initialGenre = "Todos",
   initialArtist = "Todos",
@@ -37,44 +48,121 @@ export function CatalogClient({
   const [selectedGenre, setSelectedGenre] = useState<string>(initialGenre);
   const [selectedArtist, setSelectedArtist] = useState<string>(initialArtist);
   const [groupMode, setGroupMode] = useState<GroupMode>("flat");
+
+  // Server-backed paginated song state (never loads content_blocks)
+  const [songs, setSongs] = useState<SongSummary[]>(initialPage.songs);
+  const [totalMatches, setTotalMatches] = useState<number>(initialPage.total);
+  const [hasMore, setHasMore] = useState<boolean>(initialPage.hasMore);
+  const [loadingSongs, setLoadingSongs] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
   const [selectedSongForPlaylist, setSelectedSongForPlaylist] =
-    useState<Song | null>(null);
+    useState<SongSummary | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  // If the entire catalog already fits in the initial page, filter locally with zero network roundtrips!
+  const allLoadedLocally =
+    facets.totalSongs <= PAGE_SIZE &&
+    initialGenre === "Todos" &&
+    initialArtist === "Todos" &&
+    !initialPage.hasMore;
+
+  const isFirstRenderRef = useRef(true);
+
+  useEffect(() => {
+    if (isFirstRenderRef.current) {
+      isFirstRenderRef.current = false;
+      return;
+    }
+
+    if (allLoadedLocally) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoadingSongs(true);
+      try {
+        const params = new URLSearchParams();
+        if (query.trim()) params.set("q", query.trim());
+        if (selectedGenre !== "Todos") params.set("genre", selectedGenre);
+        if (selectedArtist !== "Todos") params.set("artist", selectedArtist);
+        params.set("limit", String(PAGE_SIZE));
+        params.set("offset", "0");
+
+        const res = await fetch(`/api/songs?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as PaginatedSongsResult;
+        setSongs(data.songs ?? []);
+        setTotalMatches(data.total ?? 0);
+        setHasMore(Boolean(data.hasMore));
+      } catch (err) {
+        if ((err as Error).name !== "AbortError") {
+          console.error("[CatalogClient] Failed to query songs:", err);
+        }
+      } finally {
+        setLoadingSongs(false);
+      }
+    }, query.trim() ? 200 : 0);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, selectedGenre, selectedArtist, allLoadedLocally]);
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams();
+      if (query.trim()) params.set("q", query.trim());
+      if (selectedGenre !== "Todos") params.set("genre", selectedGenre);
+      if (selectedArtist !== "Todos") params.set("artist", selectedArtist);
+      params.set("limit", String(PAGE_SIZE));
+      params.set("offset", String(songs.length));
+
+      const res = await fetch(`/api/songs?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as PaginatedSongsResult;
+      setSongs((prev) => {
+        const seen = new Set(prev.map((s) => s.id));
+        const next = (data.songs ?? []).filter((s) => !seen.has(s.id));
+        return [...prev, ...next];
+      });
+      setTotalMatches(data.total ?? totalMatches);
+      setHasMore(Boolean(data.hasMore));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const normalizedQuery = query.trim().toLowerCase();
 
-  // Compute genre counts across all songs
-  const genreStats = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const s of initialSongs) {
-      const g = s.genre?.trim() || "Outros";
-      map.set(g, (map.get(g) ?? 0) + 1);
-    }
-    return Array.from(map.entries()).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0], "pt-BR");
-    });
-  }, [initialSongs]);
-
-  // Compute artist counts dynamically filtered by selectedGenre
+  // Compute dynamic artist chips from lightweight facets (works across thousands of songs)
   const artistStats = useMemo(() => {
     const map = new Map<string, number>();
-    for (const s of initialSongs) {
-      const g = s.genre?.trim() || "Outros";
-      if (selectedGenre !== "Todos" && g.toLowerCase() !== selectedGenre.toLowerCase()) {
+    for (const item of facets.artistsByGenre) {
+      if (
+        selectedGenre !== "Todos" &&
+        item.genre.toLowerCase() !== selectedGenre.toLowerCase()
+      ) {
         continue;
       }
-      const a = s.artist?.trim() || "Artista Desconhecido";
-      map.set(a, (map.get(a) ?? 0) + 1);
+      map.set(item.artist, (map.get(item.artist) ?? 0) + item.count);
     }
-    return Array.from(map.entries()).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0], "pt-BR");
-    });
-  }, [initialSongs, selectedGenre]);
+    return Array.from(map.entries()).sort((a, b) =>
+      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0], "pt-BR")
+    );
+  }, [facets.artistsByGenre, selectedGenre]);
 
-  const filteredSongs = useMemo(() => {
-    return initialSongs.filter((song) => {
+  // Displayed songs: local instant filtering when small catalog, server results when paginated
+  const displayedSongs = useMemo(() => {
+    if (!allLoadedLocally) return songs;
+
+    return initialPage.songs.filter((song) => {
       const songGenre = song.genre?.trim() || "Outros";
       if (
         selectedGenre !== "Todos" &&
@@ -97,12 +185,20 @@ export function CatalogClient({
         song.original_key.toLowerCase().startsWith(normalizedQuery)
       );
     });
-  }, [initialSongs, selectedGenre, selectedArtist, normalizedQuery]);
+  }, [
+    allLoadedLocally,
+    songs,
+    initialPage.songs,
+    selectedGenre,
+    selectedArtist,
+    normalizedQuery,
+  ]);
 
-  // Grouped views for "Por Artista" and "Por Gênero"
+  const effectiveTotal = allLoadedLocally ? displayedSongs.length : totalMatches;
+
   const groupedByArtist = useMemo(() => {
-    const map = new Map<string, Song[]>();
-    for (const song of filteredSongs) {
+    const map = new Map<string, SongSummary[]>();
+    for (const song of displayedSongs) {
       const key = song.artist?.trim() || "Artista Desconhecido";
       const list = map.get(key) ?? [];
       list.push(song);
@@ -111,21 +207,22 @@ export function CatalogClient({
     return Array.from(map.entries()).sort((a, b) =>
       a[0].localeCompare(b[0], "pt-BR")
     );
-  }, [filteredSongs]);
+  }, [displayedSongs]);
 
   const groupedByGenre = useMemo(() => {
-    const map = new Map<string, Song[]>();
-    for (const song of filteredSongs) {
+    const map = new Map<string, SongSummary[]>();
+    for (const song of displayedSongs) {
       const key = song.genre?.trim() || "Outros";
       const list = map.get(key) ?? [];
       list.push(song);
       map.set(key, list);
     }
-    return Array.from(map.entries()).sort((a, b) => {
-      if (b[1].length !== a[1].length) return b[1].length - a[1].length;
-      return a[0].localeCompare(b[0], "pt-BR");
-    });
-  }, [filteredSongs]);
+    return Array.from(map.entries()).sort((a, b) =>
+      b[1].length !== a[1].length
+        ? b[1].length - a[1].length
+        : a[0].localeCompare(b[0], "pt-BR")
+    );
+  }, [displayedSongs]);
 
   const filteredPlaylists = useMemo(() => {
     if (!normalizedQuery) return initialPlaylists;
@@ -144,7 +241,7 @@ export function CatalogClient({
     setTimeout(() => setToast(null), 2600);
   };
 
-  const renderSongCard = (song: Song) => (
+  const renderSongCard = (song: SongSummary) => (
     <div
       key={song.id}
       className="flex min-h-[72px] items-center justify-between gap-2 rounded-2xl border border-zinc-200/90 bg-white p-2 pl-4 shadow-xs transition hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900/70"
@@ -223,7 +320,7 @@ export function CatalogClient({
             }`}
           >
             <Music2 className="h-4 w-4" />
-            Cifras ({filteredSongs.length})
+            Cifras ({effectiveTotal})
           </button>
           <button
             type="button"
@@ -245,7 +342,7 @@ export function CatalogClient({
         {activeTab === "songs" ? (
           <>
             {/* Genre & Artist Segmentation Controls */}
-            {initialSongs.length > 0 && (
+            {facets.totalSongs > 0 && (
               <div className="space-y-2.5">
                 {/* Genre Pill Strip */}
                 <div className="flex items-center gap-2">
@@ -266,9 +363,9 @@ export function CatalogClient({
                           : "border border-zinc-200 bg-white text-zinc-700 hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
                       }`}
                     >
-                      Todos ({initialSongs.length})
+                      Todos ({facets.totalSongs})
                     </button>
-                    {genreStats.map(([genreName, count]) => (
+                    {facets.genres.map(({ name: genreName, count }) => (
                       <button
                         key={genreName}
                         type="button"
@@ -384,7 +481,12 @@ export function CatalogClient({
             )}
 
             {/* Song Results */}
-            {filteredSongs.length === 0 ? (
+            {loadingSongs ? (
+              <div className="flex items-center justify-center gap-2 py-12 text-sm text-zinc-500">
+                <Loader2 className="h-5 w-5 animate-spin text-orange-500" />
+                Buscando cifras...
+              </div>
+            ) : displayedSongs.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-zinc-300 bg-white/60 p-8 text-center dark:border-zinc-800 dark:bg-zinc-900/40">
                 <Music2 className="mx-auto h-8 w-8 text-zinc-400" />
                 <p className="mt-3 font-semibold">Nenhuma cifra encontrada</p>
@@ -416,62 +518,91 @@ export function CatalogClient({
                   </Link>
                 </div>
               </div>
-            ) : groupMode === "flat" ? (
-              <div className="space-y-2.5">
-                {filteredSongs.map(renderSongCard)}
-              </div>
-            ) : groupMode === "artist" ? (
-              <div className="space-y-5">
-                {groupedByArtist.map(([artistName, songs]) => (
-                  <section key={artistName} className="space-y-2">
-                    <div className="flex items-center justify-between px-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedArtist(artistName);
-                          setGroupMode("flat");
-                        }}
-                        className="flex items-center gap-2 text-left text-sm font-bold text-zinc-800 hover:text-orange-600 dark:text-zinc-200 dark:hover:text-orange-400"
-                      >
-                        <User className="h-4 w-4 text-orange-500" />
-                        <span>{artistName}</span>
-                        <span className="rounded-full bg-zinc-200/80 px-2 py-0.5 text-[11px] font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                          {songs.length}
-                        </span>
-                      </button>
-                    </div>
-                    <div className="space-y-2">
-                      {songs.map(renderSongCard)}
-                    </div>
-                  </section>
-                ))}
-              </div>
             ) : (
-              <div className="space-y-5">
-                {groupedByGenre.map(([genreName, songs]) => (
-                  <section key={genreName} className="space-y-2">
-                    <div className="flex items-center justify-between px-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedGenre(genreName);
-                          setGroupMode("flat");
-                        }}
-                        className="flex items-center gap-2 text-left text-sm font-bold text-zinc-800 hover:text-orange-600 dark:text-zinc-200 dark:hover:text-orange-400"
-                      >
-                        <Tag className="h-4 w-4 text-orange-500" />
-                        <span>{genreName}</span>
-                        <span className="rounded-full bg-orange-500/15 px-2 py-0.5 text-[11px] font-semibold text-orange-600 dark:text-orange-400">
-                          {songs.length}
-                        </span>
-                      </button>
-                    </div>
-                    <div className="space-y-2">
-                      {songs.map(renderSongCard)}
-                    </div>
-                  </section>
-                ))}
-              </div>
+              <>
+                {groupMode === "flat" ? (
+                  <div className="space-y-2.5">
+                    {displayedSongs.map(renderSongCard)}
+                  </div>
+                ) : groupMode === "artist" ? (
+                  <div className="space-y-5">
+                    {groupedByArtist.map(([artistName, list]) => (
+                      <section key={artistName} className="space-y-2">
+                        <div className="flex items-center justify-between px-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedArtist(artistName);
+                              setGroupMode("flat");
+                            }}
+                            className="flex items-center gap-2 text-left text-sm font-bold text-zinc-800 hover:text-orange-600 dark:text-zinc-200 dark:hover:text-orange-400"
+                          >
+                            <User className="h-4 w-4 text-orange-500" />
+                            <span>{artistName}</span>
+                            <span className="rounded-full bg-zinc-200/80 px-2 py-0.5 text-[11px] font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                              {list.length}
+                            </span>
+                          </button>
+                        </div>
+                        <div className="space-y-2">
+                          {list.map(renderSongCard)}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    {groupedByGenre.map(([genreName, list]) => (
+                      <section key={genreName} className="space-y-2">
+                        <div className="flex items-center justify-between px-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedGenre(genreName);
+                              setGroupMode("flat");
+                            }}
+                            className="flex items-center gap-2 text-left text-sm font-bold text-zinc-800 hover:text-orange-600 dark:text-zinc-200 dark:hover:text-orange-400"
+                          >
+                            <Tag className="h-4 w-4 text-orange-500" />
+                            <span>{genreName}</span>
+                            <span className="rounded-full bg-orange-500/15 px-2 py-0.5 text-[11px] font-semibold text-orange-600 dark:text-orange-400">
+                              {list.length}
+                            </span>
+                          </button>
+                        </div>
+                        <div className="space-y-2">
+                          {list.map(renderSongCard)}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                )}
+
+                {/* Load More Pagination Button */}
+                {!allLoadedLocally && hasMore && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={handleLoadMore}
+                      className="flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-zinc-300 bg-white text-sm font-bold text-zinc-800 shadow-xs transition hover:border-orange-500/50 hover:text-orange-600 active:scale-[0.99] disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                    >
+                      {loadingMore ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin text-orange-500" />
+                          Carregando mais...
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="h-4 w-4 text-orange-500" />
+                          Carregar mais cifras ({displayedSongs.length} de{" "}
+                          {effectiveTotal})
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </>
         ) : (

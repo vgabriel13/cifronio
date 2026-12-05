@@ -36,6 +36,32 @@ export interface Song {
   created_at: string;
 }
 
+export type SongSummary = Pick<
+  Song,
+  | "id"
+  | "slug"
+  | "title"
+  | "artist"
+  | "genre"
+  | "original_key"
+  | "capo"
+  | "created_at"
+>;
+
+export interface CatalogFacets {
+  totalSongs: number;
+  genres: Array<{ name: string; count: number }>;
+  artistsByGenre: Array<{ artist: string; genre: string; count: number }>;
+}
+
+export interface PaginatedSongsResult {
+  songs: SongSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
 export interface Playlist {
   id: string;
   name: string;
@@ -50,7 +76,7 @@ export interface PlaylistSongItem {
   song_id: string;
   transpose_semitones: number;
   position: number;
-  song: Song;
+  song: SongSummary;
 }
 
 export interface PlaylistWithSongs extends Playlist {

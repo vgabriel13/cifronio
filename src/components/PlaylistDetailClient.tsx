@@ -14,7 +14,7 @@ import {
   Check,
   Music2,
 } from "lucide-react";
-import type { PlaylistSongItem, PlaylistWithSongs, Song } from "@/lib/types";
+import type { PlaylistSongItem, PlaylistWithSongs, SongSummary } from "@/lib/types";
 import {
   formatSemitoneDelta,
   inferAccidentalPreference,
@@ -23,7 +23,7 @@ import {
 
 interface PlaylistDetailClientProps {
   initialPlaylist: PlaylistWithSongs;
-  allSongs: Song[];
+  allSongs: SongSummary[];
 }
 
 export function PlaylistDetailClient({
@@ -33,6 +33,7 @@ export function PlaylistDetailClient({
   const [items, setItems] = useState<PlaylistSongItem[]>(initialPlaylist.songs);
   const [showPicker, setShowPicker] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerResults, setPickerResults] = useState<SongSummary[] | null>(null);
   const [addingSongId, setAddingSongId] = useState<string | null>(null);
 
   const songIdsInPlaylist = useMemo(
@@ -40,17 +41,50 @@ export function PlaylistDetailClient({
     [items]
   );
 
+  // If the catalog exceeds the initial 200-song batch, search dynamically via lightweight API
+  React.useEffect(() => {
+    if (!showPicker || allSongs.length < 200) {
+      setPickerResults(null);
+      return;
+    }
+    const q = pickerQuery.trim();
+    if (!q) {
+      setPickerResults(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/songs?q=${encodeURIComponent(q)}&limit=60&offset=0`,
+          { signal: controller.signal }
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        setPickerResults((data.songs ?? []) as SongSummary[]);
+      } catch {
+        // Ignore abort
+      }
+    }, 200);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [showPicker, pickerQuery, allSongs.length]);
+
   const availableSongs = useMemo(() => {
+    if (pickerResults) return pickerResults;
     const q = pickerQuery.trim().toLowerCase();
     return allSongs.filter((s) => {
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
         s.artist.toLowerCase().includes(q) ||
+        (s.genre ?? "").toLowerCase().includes(q) ||
         s.original_key.toLowerCase().startsWith(q)
       );
     });
-  }, [allSongs, pickerQuery]);
+  }, [allSongs, pickerQuery, pickerResults]);
 
   const handleMove = async (index: number, direction: -1 | 1) => {
     const targetIndex = index + direction;
@@ -103,7 +137,7 @@ export function PlaylistDetailClient({
     );
   };
 
-  const handleAddSong = async (song: Song) => {
+  const handleAddSong = async (song: SongSummary) => {
     if (songIdsInPlaylist.has(song.id)) return;
     setAddingSongId(song.id);
     try {

@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { createSong, getStorageMode, listSongs } from "@/lib/data/repository";
+import {
+  createSong,
+  getCatalogFacets,
+  getStorageMode,
+  listSongsPaginated,
+} from "@/lib/data/repository";
 import type { ContentBlock } from "@/lib/types";
 
 export async function GET(request: Request) {
@@ -8,8 +13,27 @@ export async function GET(request: Request) {
     const q = searchParams.get("q") ?? undefined;
     const genre = searchParams.get("genre") ?? undefined;
     const artist = searchParams.get("artist") ?? undefined;
-    const songs = await listSongs({ q, genre, artist });
-    return NextResponse.json({ songs, storageMode: getStorageMode() });
+    const limitParam = searchParams.get("limit");
+    const offsetParam = searchParams.get("offset");
+    const includeFacets = searchParams.get("facets") === "1";
+
+    const limit = limitParam ? Number(limitParam) : 60;
+    const offset = offsetParam ? Number(offsetParam) : 0;
+
+    const [page, facets] = await Promise.all([
+      listSongsPaginated({ q, genre, artist, limit, offset }),
+      includeFacets ? getCatalogFacets() : Promise.resolve(undefined),
+    ]);
+
+    return NextResponse.json({
+      songs: page.songs,
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+      hasMore: page.hasMore,
+      ...(facets ? { facets } : {}),
+      storageMode: getStorageMode(),
+    });
   } catch (err) {
     console.error("[GET /api/songs]", err);
     return NextResponse.json(

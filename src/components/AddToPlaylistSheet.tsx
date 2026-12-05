@@ -2,11 +2,11 @@
 
 import React, { useEffect, useState } from "react";
 import { X, Plus, ListMusic, Check, Loader2 } from "lucide-react";
-import type { Playlist, Song } from "@/lib/types";
+import type { Playlist, SongSummary } from "@/lib/types";
 import { formatSemitoneDelta } from "@/lib/music/transpose";
 
 interface AddToPlaylistSheetProps {
-  song: Song | null;
+  song: SongSummary | null;
   transposeSemitones?: number;
   onClose: () => void;
   onAdded?: (playlistName: string) => void;
