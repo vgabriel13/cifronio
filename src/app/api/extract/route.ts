@@ -33,6 +33,7 @@ export async function POST(request: Request) {
       return NextResponse.json({
         title: body.title?.trim() || "",
         artist: body.artist?.trim() || "",
+        genre: parsed.detectedGenre || "Outros",
         original_key: parsed.detectedKey || "C",
         capo: parsed.detectedCapo,
         source_url: null,

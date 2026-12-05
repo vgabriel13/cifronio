@@ -9,6 +9,7 @@ import type {
   Song,
 } from "@/lib/types";
 import { buildSongSlug } from "@/lib/slug";
+import { normalizeGenre } from "@/lib/music/genres";
 import {
   getSupabaseServerClient,
   isSupabaseConfigured,
@@ -51,9 +52,24 @@ function writeLocalStore(data: LocalStoreData): void {
   }
 }
 
-export async function listSongs(query?: string): Promise<Song[]> {
+export interface SongFilterOptions {
+  q?: string;
+  genre?: string;
+  artist?: string;
+}
+
+export async function listSongs(
+  queryOrFilter?: string | SongFilterOptions
+): Promise<Song[]> {
   const supabase = getSupabaseServerClient();
-  const q = query?.trim() ?? "";
+  const filter: SongFilterOptions =
+    typeof queryOrFilter === "string"
+      ? { q: queryOrFilter }
+      : queryOrFilter ?? {};
+
+  const q = filter.q?.trim() ?? "";
+  const genre = filter.genre?.trim() ?? "";
+  const artist = filter.artist?.trim() ?? "";
 
   if (supabase) {
     let req = supabase
@@ -61,22 +77,43 @@ export async function listSongs(query?: string): Promise<Song[]> {
       .select("*")
       .order("created_at", { ascending: false });
 
+    if (genre && genre !== "Todos") {
+      req = req.ilike("genre", genre);
+    }
+
+    if (artist && artist !== "Todos") {
+      req = req.ilike("artist", artist);
+    }
+
     if (q) {
       const escaped = q.replace(/[%_,]/g, "");
       req = req.or(
-        `title.ilike.%${escaped}%,artist.ilike.%${escaped}%,original_key.ilike.${escaped}%`
+        `title.ilike.%${escaped}%,artist.ilike.%${escaped}%,genre.ilike.%${escaped}%,original_key.ilike.${escaped}%`
       );
     }
 
     const { data, error } = await req;
     if (error) throw new Error(error.message);
-    return (data ?? []) as Song[];
+    return ((data ?? []) as Song[]).map((s) => ({
+      ...s,
+      genre: normalizeGenre(s.genre),
+    }));
   }
 
   const store = readLocalStore();
-  let songs = [...store.songs].sort((a, b) =>
-    b.created_at.localeCompare(a.created_at)
-  );
+  let songs = [...store.songs]
+    .map((s) => ({ ...s, genre: normalizeGenre(s.genre) }))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+  if (genre && genre !== "Todos") {
+    const gLower = genre.toLowerCase();
+    songs = songs.filter((s) => s.genre.toLowerCase() === gLower);
+  }
+
+  if (artist && artist !== "Todos") {
+    const aLower = artist.toLowerCase();
+    songs = songs.filter((s) => s.artist.toLowerCase() === aLower);
+  }
 
   if (q) {
     const lower = q.toLowerCase();
@@ -84,6 +121,7 @@ export async function listSongs(query?: string): Promise<Song[]> {
       (s) =>
         s.title.toLowerCase().includes(lower) ||
         s.artist.toLowerCase().includes(lower) ||
+        s.genre.toLowerCase().includes(lower) ||
         s.original_key.toLowerCase() === lower ||
         s.original_key.toLowerCase().startsWith(lower)
     );
@@ -131,6 +169,7 @@ export async function getSongById(id: string): Promise<Song | null> {
 export interface CreateSongInput {
   title: string;
   artist: string;
+  genre?: string;
   original_key: string;
   capo?: number;
   source_url?: string | null;
@@ -140,6 +179,7 @@ export interface CreateSongInput {
 
 export async function createSong(input: CreateSongInput): Promise<Song> {
   const baseSlug = input.slug?.trim() || buildSongSlug(input.artist, input.title);
+  const normalizedGenre = normalizeGenre(input.genre);
   const supabase = getSupabaseServerClient();
 
   if (supabase) {
@@ -161,6 +201,7 @@ export async function createSong(input: CreateSongInput): Promise<Song> {
         slug: candidateSlug,
         title: input.title.trim(),
         artist: input.artist.trim(),
+        genre: normalizedGenre,
         original_key: input.original_key.trim() || "C",
         capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
         source_url: input.source_url || null,
@@ -185,6 +226,7 @@ export async function createSong(input: CreateSongInput): Promise<Song> {
     slug: candidateSlug,
     title: input.title.trim(),
     artist: input.artist.trim(),
+    genre: normalizedGenre,
     original_key: input.original_key.trim() || "C",
     capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
     source_url: input.source_url || null,
@@ -193,6 +235,53 @@ export async function createSong(input: CreateSongInput): Promise<Song> {
   };
 
   store.songs.unshift(song);
+  writeLocalStore(store);
+  return song;
+}
+
+export async function updateSong(
+  id: string,
+  patch: {
+    title?: string;
+    artist?: string;
+    genre?: string;
+    original_key?: string;
+    capo?: number;
+  }
+): Promise<Song | null> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const payload: Record<string, string | number> = {};
+    if (patch.title !== undefined) payload.title = patch.title.trim();
+    if (patch.artist !== undefined) payload.artist = patch.artist.trim();
+    if (patch.genre !== undefined) payload.genre = normalizeGenre(patch.genre);
+    if (patch.original_key !== undefined)
+      payload.original_key = patch.original_key.trim();
+    if (patch.capo !== undefined)
+      payload.capo = Math.max(0, Math.min(12, Number(patch.capo) || 0));
+
+    const { data, error } = await supabase
+      .from("songs")
+      .update(payload)
+      .eq("id", id)
+      .select("*")
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    return (data as Song | null) ?? null;
+  }
+
+  const store = readLocalStore();
+  const song = store.songs.find((s) => s.id === id);
+  if (!song) return null;
+  if (patch.title !== undefined) song.title = patch.title.trim();
+  if (patch.artist !== undefined) song.artist = patch.artist.trim();
+  if (patch.genre !== undefined) song.genre = normalizeGenre(patch.genre);
+  if (patch.original_key !== undefined)
+    song.original_key = patch.original_key.trim();
+  if (patch.capo !== undefined)
+    song.capo = Math.max(0, Math.min(12, Number(patch.capo) || 0));
   writeLocalStore(store);
   return song;
 }

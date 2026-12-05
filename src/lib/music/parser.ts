@@ -6,6 +6,7 @@ import type {
   ExtractedCifra,
 } from "@/lib/types";
 import { isValidChordToken, parseChord } from "@/lib/music/transpose";
+import { normalizeGenre } from "@/lib/music/genres";
 
 const ZERO_WIDTH_REGEX = /[\u200B-\u200D\uFEFF]/g;
 
@@ -294,6 +295,7 @@ export function parseCifraClubHtml(
 
   let title = "";
   let artist = "";
+  let genre = "";
 
   // 1. Primary metadata extraction via JSON-LD (immune to CSS module class hashing)
   $('script[type="application/ld+json"]').each((_, el) => {
@@ -317,6 +319,20 @@ export function parseCifraClubHtml(
           typeof item.byArtist.name === "string"
         ) {
           artist = artist || item.byArtist.name.trim();
+        }
+        if (
+          types.includes("BreadcrumbList") &&
+          Array.isArray(item.itemListElement)
+        ) {
+          const styleCrumb = item.itemListElement.find(
+            (crumb: { position?: number; name?: string; item?: string }) =>
+              (typeof crumb.item === "string" &&
+                crumb.item.includes("/estilos/")) ||
+              crumb.position === 2
+          );
+          if (styleCrumb && typeof styleCrumb.name === "string") {
+            genre = genre || normalizeGenre(styleCrumb.name);
+          }
         }
       }
     } catch {
@@ -408,6 +424,7 @@ export function parseCifraClubHtml(
   return {
     title,
     artist,
+    genre: normalizeGenre(genre),
     original_key: originalKey,
     capo,
     source_url: sourceUrl,
@@ -505,11 +522,13 @@ export function parseRawCifraText(rawText: string): {
   blocks: ContentBlock[];
   detectedKey: string | null;
   detectedCapo: number;
+  detectedGenre: string | null;
 } {
   const rawLines = rawText.split(/\r?\n/).map((l) => cleanLine(l));
   const blocks: ContentBlock[] = [];
   let detectedKey: string | null = null;
   let detectedCapo = 0;
+  let detectedGenre: string | null = null;
 
   let i = 0;
   while (i < rawLines.length) {
@@ -521,7 +540,7 @@ export function parseRawCifraText(rawText: string): {
       continue;
     }
 
-    // Metadata headers optionally pasted at top ("Tom: G", "Capotraste: 2ª casa")
+    // Metadata headers optionally pasted at top ("Tom: G", "Capotraste: 2ª casa", "Gênero: Samba")
     const tomHeader = trimmed.match(/^Tom\s*:\s*(.+)$/i);
     if (tomHeader) {
       detectedKey = parseToneString(tomHeader[1]).key;
@@ -532,6 +551,13 @@ export function parseRawCifraText(rawText: string): {
     const capoHeader = trimmed.match(/^Capo(?:traste)?\s*:\s*(.+)$/i);
     if (capoHeader) {
       detectedCapo = parseCapoString(capoHeader[1]);
+      i++;
+      continue;
+    }
+
+    const genreHeader = trimmed.match(/^G[eê]nero\s*:\s*(.+)$/i);
+    if (genreHeader) {
+      detectedGenre = normalizeGenre(genreHeader[1]);
       i++;
       continue;
     }
@@ -617,5 +643,6 @@ export function parseRawCifraText(rawText: string): {
     blocks,
     detectedKey: detectedKey ?? inferKeyFromBlocks(blocks),
     detectedCapo,
+    detectedGenre,
   };
 }

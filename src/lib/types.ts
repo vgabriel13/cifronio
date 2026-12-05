@@ -28,6 +28,7 @@ export interface Song {
   slug: string;
   title: string;
   artist: string;
+  genre: string;
   original_key: string;
   capo: number;
   source_url: string | null;
@@ -59,6 +60,7 @@ export interface PlaylistWithSongs extends Playlist {
 export interface ExtractedCifra {
   title: string;
   artist: string;
+  genre: string;
   original_key: string;
   capo: number;
   source_url: string | null;

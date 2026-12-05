@@ -6,7 +6,9 @@ export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     const q = searchParams.get("q") ?? undefined;
-    const songs = await listSongs(q);
+    const genre = searchParams.get("genre") ?? undefined;
+    const artist = searchParams.get("artist") ?? undefined;
+    const songs = await listSongs({ q, genre, artist });
     return NextResponse.json({ songs, storageMode: getStorageMode() });
   } catch (err) {
     console.error("[GET /api/songs]", err);
@@ -22,6 +24,7 @@ export async function POST(request: Request) {
     const body = (await request.json()) as {
       title?: string;
       artist?: string;
+      genre?: string;
       original_key?: string;
       capo?: number;
       source_url?: string | null;
@@ -45,6 +48,7 @@ export async function POST(request: Request) {
     const song = await createSong({
       title: body.title,
       artist: body.artist,
+      genre: body.genre || "Outros",
       original_key: body.original_key || "C",
       capo: body.capo ?? 0,
       source_url: body.source_url ?? null,

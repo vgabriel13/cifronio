@@ -19,8 +19,10 @@ import {
   inferAccidentalPreference,
   transposeKey,
 } from "@/lib/music/transpose";
+import { COMMON_GENRES } from "@/lib/music/genres";
 
 const EXAMPLE_RAW_CIFRA = `Tom: G
+Gênero: Samba
 Capotraste: 0
 
 [Intro] G  D/F#  Em7  C9
@@ -108,6 +110,7 @@ export function ImportClient() {
         body: JSON.stringify({
           title: draft.title.trim(),
           artist: draft.artist.trim(),
+          genre: draft.genre?.trim() || "Outros",
           original_key: draft.original_key.trim() || "C",
           capo: Number(draft.capo) || 0,
           source_url: draft.source_url,
@@ -331,6 +334,31 @@ export function ImportClient() {
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                Gênero Musical
+              </label>
+              <select
+                value={
+                  (COMMON_GENRES as readonly string[]).includes(draft.genre)
+                    ? draft.genre
+                    : draft.genre || "Outros"
+                }
+                onChange={(e) => setDraft({ ...draft, genre: e.target.value })}
+                className="h-11 w-full rounded-xl border border-zinc-300 bg-stone-50 px-3 text-sm font-medium outline-none focus:border-orange-500 dark:border-zinc-700 dark:bg-zinc-950"
+              >
+                {draft.genre &&
+                  !(COMMON_GENRES as readonly string[]).includes(draft.genre) && (
+                    <option value={draft.genre}>{draft.genre}</option>
+                  )}
+                {COMMON_GENRES.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
                 Tom Original (forma dos acordes)
               </label>
               <select
@@ -408,8 +436,13 @@ export function ImportClient() {
                 <p className="truncate font-bold">
                   {draft.title || "Título da música"}
                 </p>
-                <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
                   <span>{draft.artist || "Artista"}</span>
+                  {draft.genre && (
+                    <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                      {draft.genre}
+                    </span>
+                  )}
                   {draft.capo > 0 && (
                     <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono font-semibold text-amber-600 dark:text-amber-400">
                       Capo {draft.capo}ª

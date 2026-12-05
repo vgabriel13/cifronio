@@ -188,7 +188,20 @@ export function CifraViewerClient({
                 {song.title}
               </h1>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                <span className="truncate">{song.artist}</span>
+                <Link
+                  href={`/?artist=${encodeURIComponent(song.artist)}`}
+                  className="truncate hover:text-orange-600 hover:underline dark:hover:text-orange-400"
+                >
+                  {song.artist}
+                </Link>
+                {song.genre && (
+                  <Link
+                    href={`/?genre=${encodeURIComponent(song.genre)}`}
+                    className="rounded bg-zinc-200/80 px-1.5 py-0.5 text-[11px] font-medium text-zinc-700 hover:bg-orange-500/15 hover:text-orange-600 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:text-orange-400"
+                  >
+                    {song.genre}
+                  </Link>
+                )}
                 {song.capo > 0 && (
                   <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-700 dark:text-amber-400">
                     Capo {song.capo}ª casa

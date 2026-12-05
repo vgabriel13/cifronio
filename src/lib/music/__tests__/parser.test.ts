@@ -32,6 +32,9 @@ describe("Cifra Club HTML deterministic parser", () => {
           <script type="application/ld+json">
             {"@context":"https://schema.org","@type":"MusicComposition","name":"Wonderwall"}
           </script>
+          <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Início","item":"https://www.cifraclub.com.br/"},{"@type":"ListItem","position":2,"name":"Rock","item":"https://www.cifraclub.com.br/estilos/rock/"}]}
+          </script>
         </head>
         <body>
           <h1>Wonderwall<span class="u-srOnly"> (Cifra verificada)</span></h1>
@@ -62,6 +65,7 @@ B|---3---3---|
 
     expect(result.title).toBe("Wonderwall");
     expect(result.artist).toBe("Oasis");
+    expect(result.genre).toBe("Rock");
     expect(result.original_key).toBe("Em");
     expect(result.capo).toBe(2);
     expect(result.warnings?.length).toBe(1);
@@ -94,6 +98,7 @@ describe("Raw text fallback parser", () => {
   it("converts alternating chord/lyric lines, sections, and metadata headers into content_blocks", () => {
     const raw = `
 Tom: D
+Gênero: Pagode
 Capotraste: 0
 
 [Intro] D  G7M  A7  A#°
@@ -111,6 +116,7 @@ Gm7         C7(4/9)     F#m7
 
     const parsed = parseRawCifraText(raw);
     expect(parsed.detectedKey).toBe("D");
+    expect(parsed.detectedGenre).toBe("Pagode");
     expect(parsed.detectedCapo).toBe(0);
     expect(parsed.blocks).toEqual([
       { type: "section", label: "Intro" },

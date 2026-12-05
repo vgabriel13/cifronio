@@ -13,6 +13,7 @@ create table if not exists public.songs (
   slug text not null unique,
   title text not null,
   artist text not null,
+  genre text not null default 'Outros',
   original_key text not null default 'C',
   capo integer not null default 0 check (capo >= 0 and capo <= 12),
   source_url text,
@@ -39,12 +40,18 @@ create table if not exists public.playlist_songs (
   unique (playlist_id, song_id)
 );
 
--- 5. Índices otimizados para busca instantânea por título, artista ou tom
+-- 5. Índices otimizados para busca e segmentação por título, artista, gênero ou tom
 create index if not exists idx_songs_title_trgm
   on public.songs using gin (title gin_trgm_ops);
 
 create index if not exists idx_songs_artist_trgm
   on public.songs using gin (artist gin_trgm_ops);
+
+create index if not exists idx_songs_genre_trgm
+  on public.songs using gin (genre gin_trgm_ops);
+
+create index if not exists idx_songs_genre_artist
+  on public.songs (genre, artist);
 
 create index if not exists idx_songs_original_key
   on public.songs (original_key);
@@ -55,7 +62,11 @@ create index if not exists idx_songs_created_at
 create index if not exists idx_playlist_songs_playlist_position
   on public.playlist_songs (playlist_id, position asc);
 
--- 6. Row Level Security (RLS) — Políticas abertas para uso pessoal/aberto na V1
+-- 6. Grants explícitos para a Data API do Supabase
+grant usage on schema public to anon, authenticated;
+grant all on table public.songs, public.playlists, public.playlist_songs to anon, authenticated;
+
+-- 7. Row Level Security (RLS) — Políticas abertas para uso pessoal/aberto na V1
 alter table public.songs enable row level security;
 alter table public.playlists enable row level security;
 alter table public.playlist_songs enable row level security;
