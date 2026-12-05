@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <rect width="192" height="192" rx="40" fill="#18181b"/>
+  <rect x="12" y="12" width="168" height="168" rx="32" fill="none" stroke="#f97316" stroke-width="6" stroke-opacity="0.35"/>
+  <text x="96" y="114" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="800" font-size="78" fill="#f97316">C#</text>
+  <rect x="44" y="138" width="104" height="8" rx="4" fill="#fafafa" fill-opacity="0.85"/>
+</svg>

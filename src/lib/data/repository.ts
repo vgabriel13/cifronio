@@ -1,0 +1,554 @@
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
+import type {
+  ContentBlock,
+  Playlist,
+  PlaylistSongItem,
+  PlaylistWithSongs,
+  Song,
+} from "@/lib/types";
+import { buildSongSlug } from "@/lib/slug";
+import {
+  getSupabaseServerClient,
+  isSupabaseConfigured,
+} from "@/lib/supabase/server";
+import { createInitialSeedData, type LocalStoreData } from "@/lib/data/seed";
+
+const LOCAL_DATA_FILE = path.join(process.cwd(), ".cifronio-local-data.json");
+
+let memoryFallbackStore: LocalStoreData | null = null;
+
+export function getStorageMode(): "supabase" | "local" {
+  return isSupabaseConfigured() ? "supabase" : "local";
+}
+
+function readLocalStore(): LocalStoreData {
+  try {
+    if (fs.existsSync(LOCAL_DATA_FILE)) {
+      const raw = fs.readFileSync(LOCAL_DATA_FILE, "utf-8");
+      const parsed = JSON.parse(raw) as LocalStoreData;
+      memoryFallbackStore = parsed;
+      return parsed;
+    }
+  } catch {
+    // Fall back to in-memory store if FS is read-only (e.g. serverless without env)
+  }
+
+  if (!memoryFallbackStore) {
+    memoryFallbackStore = createInitialSeedData();
+    writeLocalStore(memoryFallbackStore);
+  }
+  return memoryFallbackStore;
+}
+
+function writeLocalStore(data: LocalStoreData): void {
+  memoryFallbackStore = data;
+  try {
+    fs.writeFileSync(LOCAL_DATA_FILE, JSON.stringify(data, null, 2), "utf-8");
+  } catch {
+    // Read-only filesystem fallback — stays in memory
+  }
+}
+
+export async function listSongs(query?: string): Promise<Song[]> {
+  const supabase = getSupabaseServerClient();
+  const q = query?.trim() ?? "";
+
+  if (supabase) {
+    let req = supabase
+      .from("songs")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    if (q) {
+      const escaped = q.replace(/[%_,]/g, "");
+      req = req.or(
+        `title.ilike.%${escaped}%,artist.ilike.%${escaped}%,original_key.ilike.${escaped}%`
+      );
+    }
+
+    const { data, error } = await req;
+    if (error) throw new Error(error.message);
+    return (data ?? []) as Song[];
+  }
+
+  const store = readLocalStore();
+  let songs = [...store.songs].sort((a, b) =>
+    b.created_at.localeCompare(a.created_at)
+  );
+
+  if (q) {
+    const lower = q.toLowerCase();
+    songs = songs.filter(
+      (s) =>
+        s.title.toLowerCase().includes(lower) ||
+        s.artist.toLowerCase().includes(lower) ||
+        s.original_key.toLowerCase() === lower ||
+        s.original_key.toLowerCase().startsWith(lower)
+    );
+  }
+
+  return songs;
+}
+
+export async function getSongBySlug(slug: string): Promise<Song | null> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("songs")
+      .select("*")
+      .eq("slug", slug)
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    return (data as Song | null) ?? null;
+  }
+
+  const store = readLocalStore();
+  return store.songs.find((s) => s.slug === slug) ?? null;
+}
+
+export async function getSongById(id: string): Promise<Song | null> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("songs")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    return (data as Song | null) ?? null;
+  }
+
+  const store = readLocalStore();
+  return store.songs.find((s) => s.id === id) ?? null;
+}
+
+export interface CreateSongInput {
+  title: string;
+  artist: string;
+  original_key: string;
+  capo?: number;
+  source_url?: string | null;
+  content_blocks: ContentBlock[];
+  slug?: string;
+}
+
+export async function createSong(input: CreateSongInput): Promise<Song> {
+  const baseSlug = input.slug?.trim() || buildSongSlug(input.artist, input.title);
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    let candidateSlug = baseSlug;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const { data: existing } = await supabase
+        .from("songs")
+        .select("id")
+        .eq("slug", candidateSlug)
+        .maybeSingle();
+
+      if (!existing) break;
+      candidateSlug = `${baseSlug}-${attempt + 2}`;
+    }
+
+    const { data, error } = await supabase
+      .from("songs")
+      .insert({
+        slug: candidateSlug,
+        title: input.title.trim(),
+        artist: input.artist.trim(),
+        original_key: input.original_key.trim() || "C",
+        capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
+        source_url: input.source_url || null,
+        content_blocks: input.content_blocks,
+      })
+      .select("*")
+      .single();
+
+    if (error) throw new Error(error.message);
+    return data as Song;
+  }
+
+  const store = readLocalStore();
+  let candidateSlug = baseSlug;
+  let counter = 2;
+  while (store.songs.some((s) => s.slug === candidateSlug)) {
+    candidateSlug = `${baseSlug}-${counter++}`;
+  }
+
+  const song: Song = {
+    id: crypto.randomUUID(),
+    slug: candidateSlug,
+    title: input.title.trim(),
+    artist: input.artist.trim(),
+    original_key: input.original_key.trim() || "C",
+    capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
+    source_url: input.source_url || null,
+    content_blocks: input.content_blocks,
+    created_at: new Date().toISOString(),
+  };
+
+  store.songs.unshift(song);
+  writeLocalStore(store);
+  return song;
+}
+
+export async function deleteSong(id: string): Promise<boolean> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { error } = await supabase.from("songs").delete().eq("id", id);
+    if (error) throw new Error(error.message);
+    return true;
+  }
+
+  const store = readLocalStore();
+  const before = store.songs.length;
+  store.songs = store.songs.filter((s) => s.id !== id);
+  store.playlist_songs = store.playlist_songs.filter((ps) => ps.song_id !== id);
+  writeLocalStore(store);
+  return store.songs.length < before;
+}
+
+export async function listPlaylists(): Promise<Playlist[]> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { data: playlists, error } = await supabase
+      .from("playlists")
+      .select("*, playlist_songs(count)")
+      .order("created_at", { ascending: false });
+
+    if (error) throw new Error(error.message);
+
+    return (playlists ?? []).map((p: Record<string, unknown>) => {
+      const counts = p.playlist_songs as Array<{ count: number }> | undefined;
+      return {
+        id: String(p.id),
+        name: String(p.name),
+        description: String(p.description ?? ""),
+        created_at: String(p.created_at),
+        song_count: counts?.[0]?.count ?? 0,
+      };
+    });
+  }
+
+  const store = readLocalStore();
+  return [...store.playlists]
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .map((p) => ({
+      ...p,
+      song_count: store.playlist_songs.filter((ps) => ps.playlist_id === p.id)
+        .length,
+    }));
+}
+
+export async function getPlaylistWithSongs(
+  id: string
+): Promise<PlaylistWithSongs | null> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { data: playlist, error: pErr } = await supabase
+      .from("playlists")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (pErr) throw new Error(pErr.message);
+    if (!playlist) return null;
+
+    const { data: items, error: iErr } = await supabase
+      .from("playlist_songs")
+      .select("id, playlist_id, song_id, transpose_semitones, position, song:songs(*)")
+      .eq("playlist_id", id)
+      .order("position", { ascending: true });
+
+    if (iErr) throw new Error(iErr.message);
+
+    const formatted: PlaylistSongItem[] = (items ?? [])
+      .filter((row: Record<string, unknown>) => Boolean(row.song))
+      .map((row: Record<string, unknown>) => ({
+        id: String(row.id),
+        playlist_id: String(row.playlist_id),
+        song_id: String(row.song_id),
+        transpose_semitones: Number(row.transpose_semitones ?? 0),
+        position: Number(row.position ?? 0),
+        song: row.song as Song,
+      }));
+
+    return {
+      ...(playlist as Playlist),
+      song_count: formatted.length,
+      songs: formatted,
+    };
+  }
+
+  const store = readLocalStore();
+  const playlist = store.playlists.find((p) => p.id === id);
+  if (!playlist) return null;
+
+  const songsById = new Map(store.songs.map((s) => [s.id, s]));
+  const items: PlaylistSongItem[] = store.playlist_songs
+    .filter((ps) => ps.playlist_id === id && songsById.has(ps.song_id))
+    .sort((a, b) => a.position - b.position)
+    .map((ps) => ({
+      id: ps.id,
+      playlist_id: ps.playlist_id,
+      song_id: ps.song_id,
+      transpose_semitones: ps.transpose_semitones,
+      position: ps.position,
+      song: songsById.get(ps.song_id)!,
+    }));
+
+  return {
+    ...playlist,
+    song_count: items.length,
+    songs: items,
+  };
+}
+
+export async function createPlaylist(
+  name: string,
+  description = ""
+): Promise<Playlist> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("playlists")
+      .insert({ name: name.trim(), description: description.trim() })
+      .select("*")
+      .single();
+
+    if (error) throw new Error(error.message);
+    return { ...(data as Playlist), song_count: 0 };
+  }
+
+  const store = readLocalStore();
+  const playlist: Playlist = {
+    id: crypto.randomUUID(),
+    name: name.trim(),
+    description: description.trim(),
+    created_at: new Date().toISOString(),
+    song_count: 0,
+  };
+  store.playlists.unshift(playlist);
+  writeLocalStore(store);
+  return playlist;
+}
+
+export async function updatePlaylist(
+  id: string,
+  patch: { name?: string; description?: string }
+): Promise<Playlist | null> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const updatePayload: Record<string, string> = {};
+    if (patch.name !== undefined) updatePayload.name = patch.name.trim();
+    if (patch.description !== undefined)
+      updatePayload.description = patch.description.trim();
+
+    const { data, error } = await supabase
+      .from("playlists")
+      .update(updatePayload)
+      .eq("id", id)
+      .select("*")
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    return (data as Playlist | null) ?? null;
+  }
+
+  const store = readLocalStore();
+  const playlist = store.playlists.find((p) => p.id === id);
+  if (!playlist) return null;
+  if (patch.name !== undefined) playlist.name = patch.name.trim();
+  if (patch.description !== undefined)
+    playlist.description = patch.description.trim();
+  writeLocalStore(store);
+  return playlist;
+}
+
+export async function deletePlaylist(id: string): Promise<boolean> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { error } = await supabase.from("playlists").delete().eq("id", id);
+    if (error) throw new Error(error.message);
+    return true;
+  }
+
+  const store = readLocalStore();
+  const before = store.playlists.length;
+  store.playlists = store.playlists.filter((p) => p.id !== id);
+  store.playlist_songs = store.playlist_songs.filter(
+    (ps) => ps.playlist_id !== id
+  );
+  writeLocalStore(store);
+  return store.playlists.length < before;
+}
+
+export async function addSongToPlaylist(
+  playlistId: string,
+  songId: string,
+  transposeSemitones = 0
+): Promise<{ alreadyExists: boolean }> {
+  const clampedSemitones = Math.max(-11, Math.min(11, transposeSemitones));
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { data: existing } = await supabase
+      .from("playlist_songs")
+      .select("id")
+      .eq("playlist_id", playlistId)
+      .eq("song_id", songId)
+      .maybeSingle();
+
+    if (existing) {
+      await supabase
+        .from("playlist_songs")
+        .update({ transpose_semitones: clampedSemitones })
+        .eq("id", existing.id);
+      return { alreadyExists: true };
+    }
+
+    const { data: lastRow } = await supabase
+      .from("playlist_songs")
+      .select("position")
+      .eq("playlist_id", playlistId)
+      .order("position", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    const nextPos = lastRow ? Number(lastRow.position) + 1 : 0;
+
+    const { error } = await supabase.from("playlist_songs").insert({
+      playlist_id: playlistId,
+      song_id: songId,
+      transpose_semitones: clampedSemitones,
+      position: nextPos,
+    });
+
+    if (error) throw new Error(error.message);
+    return { alreadyExists: false };
+  }
+
+  const store = readLocalStore();
+  const existing = store.playlist_songs.find(
+    (ps) => ps.playlist_id === playlistId && ps.song_id === songId
+  );
+
+  if (existing) {
+    existing.transpose_semitones = clampedSemitones;
+    writeLocalStore(store);
+    return { alreadyExists: true };
+  }
+
+  const currentItems = store.playlist_songs.filter(
+    (ps) => ps.playlist_id === playlistId
+  );
+  const maxPos = currentItems.reduce(
+    (max, item) => Math.max(max, item.position),
+    -1
+  );
+
+  store.playlist_songs.push({
+    id: crypto.randomUUID(),
+    playlist_id: playlistId,
+    song_id: songId,
+    transpose_semitones: clampedSemitones,
+    position: maxPos + 1,
+    created_at: new Date().toISOString(),
+  });
+  writeLocalStore(store);
+  return { alreadyExists: false };
+}
+
+export async function updatePlaylistSongTranspose(
+  playlistId: string,
+  songId: string,
+  transposeSemitones: number
+): Promise<boolean> {
+  const clamped = Math.max(-11, Math.min(11, transposeSemitones));
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { error } = await supabase
+      .from("playlist_songs")
+      .update({ transpose_semitones: clamped })
+      .eq("playlist_id", playlistId)
+      .eq("song_id", songId);
+
+    if (error) throw new Error(error.message);
+    return true;
+  }
+
+  const store = readLocalStore();
+  const item = store.playlist_songs.find(
+    (ps) => ps.playlist_id === playlistId && ps.song_id === songId
+  );
+  if (!item) return false;
+  item.transpose_semitones = clamped;
+  writeLocalStore(store);
+  return true;
+}
+
+export async function reorderPlaylistSongs(
+  playlistId: string,
+  orderedSongIds: string[]
+): Promise<boolean> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    for (let idx = 0; idx < orderedSongIds.length; idx++) {
+      const { error } = await supabase
+        .from("playlist_songs")
+        .update({ position: idx })
+        .eq("playlist_id", playlistId)
+        .eq("song_id", orderedSongIds[idx]);
+      if (error) throw new Error(error.message);
+    }
+    return true;
+  }
+
+  const store = readLocalStore();
+  const orderMap = new Map(orderedSongIds.map((id, idx) => [id, idx]));
+  for (const ps of store.playlist_songs) {
+    if (ps.playlist_id === playlistId && orderMap.has(ps.song_id)) {
+      ps.position = orderMap.get(ps.song_id)!;
+    }
+  }
+  writeLocalStore(store);
+  return true;
+}
+
+export async function removeSongFromPlaylist(
+  playlistId: string,
+  songId: string
+): Promise<boolean> {
+  const supabase = getSupabaseServerClient();
+
+  if (supabase) {
+    const { error } = await supabase
+      .from("playlist_songs")
+      .delete()
+      .eq("playlist_id", playlistId)
+      .eq("song_id", songId);
+    if (error) throw new Error(error.message);
+    return true;
+  }
+
+  const store = readLocalStore();
+  const before = store.playlist_songs.length;
+  store.playlist_songs = store.playlist_songs.filter(
+    (ps) => !(ps.playlist_id === playlistId && ps.song_id === songId)
+  );
+  writeLocalStore(store);
+  return store.playlist_songs.length < before;
+}
