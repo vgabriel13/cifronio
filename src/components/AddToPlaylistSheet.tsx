@@ -1,9 +1,15 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { X, Plus, ListMusic, Check, Loader2 } from "lucide-react";
+import { X, Plus, ListMusic, Check } from "lucide-react";
 import type { Playlist, SongSummary } from "@/lib/types";
 import { formatSemitoneDelta } from "@/lib/music/transpose";
+import {
+  addSongToLocalPlaylist,
+  createLocalPlaylist,
+  listLocalPlaylists,
+  subscribeLocalStore,
+} from "@/lib/storage/localUserStore";
 
 interface AddToPlaylistSheetProps {
   song: SongSummary | null;
@@ -19,66 +25,55 @@ export function AddToPlaylistSheet({
   onAdded,
 }: AddToPlaylistSheetProps) {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
-  const [creating, setCreating] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     if (!song) return;
     setFeedback(null);
-    setLoading(true);
-    fetch("/api/playlists")
-      .then((r) => r.json())
-      .then((data) => setPlaylists(data.playlists ?? []))
-      .catch(() => setPlaylists([]))
-      .finally(() => setLoading(false));
+    const sync = () => setPlaylists(listLocalPlaylists());
+    sync();
+    return subscribeLocalStore(sync);
   }, [song]);
 
   if (!song) return null;
 
-  const handleAdd = async (playlist: Playlist) => {
-    setBusyId(playlist.id);
-    setFeedback(null);
-    try {
-      const res = await fetch(`/api/playlists/${playlist.id}/songs`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          songId: song.id,
-          transpose_semitones: transposeSemitones,
-        }),
-      });
-      if (res.ok) {
-        setFeedback(`Adicionada em "${playlist.name}"!`);
-        onAdded?.(playlist.name);
-        setTimeout(() => onClose(), 650);
-      }
-    } finally {
-      setBusyId(null);
+  const songSummary: SongSummary = {
+    id: song.id,
+    slug: song.slug,
+    title: song.title,
+    artist: song.artist,
+    genre: song.genre,
+    original_key: song.original_key,
+    capo: song.capo,
+    created_at: song.created_at,
+  };
+
+  const handleAdd = (playlist: Playlist) => {
+    const updated = addSongToLocalPlaylist(
+      playlist.id,
+      songSummary,
+      transposeSemitones
+    );
+    if (updated) {
+      setPlaylists(listLocalPlaylists());
+      setFeedback(`Adicionada em "${playlist.name}"!`);
+      onAdded?.(playlist.name);
+      setTimeout(() => onClose(), 650);
     }
   };
 
-  const handleCreateAndAdd = async (e: React.FormEvent) => {
+  const handleCreateAndAdd = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
-    setCreating(true);
-    try {
-      const res = await fetch("/api/playlists", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newName.trim() }),
-      });
-      const data = await res.json();
-      if (res.ok && data.playlist) {
-        setNewName("");
-        setPlaylists((prev) => [data.playlist, ...prev]);
-        await handleAdd(data.playlist);
-      }
-    } finally {
-      setCreating(false);
-    }
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    const created = createLocalPlaylist(trimmed, "");
+    setNewName("");
+    addSongToLocalPlaylist(created.id, songSummary, transposeSemitones);
+    setPlaylists(listLocalPlaylists());
+    setFeedback(`Criado e adicionada em "${created.name}"!`);
+    onAdded?.(created.name);
+    setTimeout(() => onClose(), 650);
   };
 
   return (
@@ -120,20 +115,15 @@ export function AddToPlaylistSheet({
         )}
 
         <div className="mt-4 max-h-60 space-y-2 overflow-y-auto">
-          {loading ? (
-            <div className="flex justify-center py-6">
-              <Loader2 className="h-5 w-5 animate-spin text-orange-500" />
-            </div>
-          ) : playlists.length === 0 ? (
+          {playlists.length === 0 ? (
             <p className="py-4 text-center text-xs text-zinc-500">
-              Você ainda não tem repertórios. Crie um abaixo!
+              Você ainda não tem repertórios neste dispositivo. Crie um abaixo!
             </p>
           ) : (
             playlists.map((pl) => (
               <button
                 key={pl.id}
                 type="button"
-                disabled={busyId === pl.id}
                 onClick={() => handleAdd(pl)}
                 className="flex min-h-[52px] w-full items-center justify-between gap-3 rounded-xl border border-zinc-200 px-3.5 py-2.5 text-left transition hover:border-orange-500/50 hover:bg-orange-500/5 active:scale-[0.99] dark:border-zinc-800"
               >
@@ -147,18 +137,17 @@ export function AddToPlaylistSheet({
                     </p>
                   </div>
                 </div>
-                {busyId === pl.id ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-orange-500" />
-                ) : (
-                  <Plus className="h-5 w-5 text-zinc-400" />
-                )}
+                <Plus className="h-5 w-5 text-zinc-400" />
               </button>
             ))
           )}
         </div>
 
         {/* Quick create new playlist */}
-        <form onSubmit={handleCreateAndAdd} className="mt-4 flex gap-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+        <form
+          onSubmit={handleCreateAndAdd}
+          className="mt-4 flex gap-2 border-t border-zinc-200 pt-4 dark:border-zinc-800"
+        >
           <input
             type="text"
             value={newName}
@@ -168,14 +157,10 @@ export function AddToPlaylistSheet({
           />
           <button
             type="submit"
-            disabled={creating || !newName.trim()}
+            disabled={!newName.trim()}
             className="flex h-12 items-center gap-1.5 rounded-xl bg-orange-600 px-4 text-sm font-bold text-white transition hover:bg-orange-500 disabled:opacity-50"
           >
-            {creating ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Plus className="h-4 w-4" />
-            )}
+            <Plus className="h-4 w-4" />
             Criar
           </button>
         </form>

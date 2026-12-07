@@ -11,7 +11,6 @@ import {
   Database,
 } from "lucide-react";
 import { useTheme } from "@/components/ThemeProvider";
-import { AdminLockButton } from "@/components/AdminLockButton";
 
 interface AppHeaderProps {
   storageMode?: "supabase" | "local";
@@ -75,7 +74,6 @@ export function AppHeader({ storageMode }: AppHeaderProps) {
                 Modo Local
               </span>
             )}
-            <AdminLockButton />
             <button
               type="button"
               onClick={toggleTheme}

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ListMusic,
@@ -10,9 +10,17 @@ import {
   Check,
   X,
   ChevronRight,
-  Loader2,
+  Smartphone,
 } from "lucide-react";
 import type { Playlist } from "@/lib/types";
+import {
+  createLocalPlaylist,
+  deleteLocalPlaylist,
+  listLocalPlaylists,
+  mergePlaylists,
+  subscribeLocalStore,
+  updateLocalPlaylist,
+} from "@/lib/storage/localUserStore";
 
 interface PlaylistsClientProps {
   initialPlaylists: Playlist[];
@@ -22,36 +30,36 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
   const [playlists, setPlaylists] = useState<Playlist[]>(initialPlaylists);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [creating, setCreating] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   // Edit inline state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editDescription, setEditDescription] = useState("");
-  const [busyId, setBusyId] = useState<string | null>(null);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  useEffect(() => {
+    const sync = () => {
+      setPlaylists(mergePlaylists(listLocalPlaylists(), initialPlaylists));
+    };
+    sync();
+    return subscribeLocalStore(sync);
+  }, [initialPlaylists]);
+
+  const flashFeedback = (msg: string) => {
+    setFeedback(msg);
+    setTimeout(() => setFeedback(null), 2400);
+  };
+
+  const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    setCreating(true);
-    try {
-      const res = await fetch("/api/playlists", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name.trim(),
-          description: description.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && data.playlist) {
-        setPlaylists((prev) => [data.playlist, ...prev]);
-        setName("");
-        setDescription("");
-      }
-    } finally {
-      setCreating(false);
-    }
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+
+    const created = createLocalPlaylist(trimmedName, description.trim());
+    setPlaylists(mergePlaylists(listLocalPlaylists(), initialPlaylists));
+    setName("");
+    setDescription("");
+    flashFeedback(`Repertório "${created.name}" salvo neste dispositivo!`);
   };
 
   const startEdit = (pl: Playlist) => {
@@ -60,64 +68,42 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
     setEditDescription(pl.description);
   };
 
-  const handleSaveEdit = async (id: string) => {
+  const handleSaveEdit = (pl: Playlist) => {
     if (!editName.trim()) return;
-    setBusyId(id);
-    try {
-      const res = await fetch(`/api/playlists/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: editName.trim(),
-          description: editDescription.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && data.playlist) {
-        setPlaylists((prev) =>
-          prev.map((p) =>
-            p.id === id
-              ? {
-                  ...p,
-                  name: data.playlist.name,
-                  description: data.playlist.description,
-                }
-              : p
-          )
-        );
-        setEditingId(null);
-      }
-    } finally {
-      setBusyId(null);
-    }
+    updateLocalPlaylist(
+      pl.id,
+      { name: editName.trim(), description: editDescription.trim() },
+      pl
+    );
+    setPlaylists(mergePlaylists(listLocalPlaylists(), initialPlaylists));
+    setEditingId(null);
+    flashFeedback("Repertório atualizado!");
   };
 
-  const handleDelete = async (pl: Playlist) => {
+  const handleDelete = (pl: Playlist) => {
     const confirmed = window.confirm(
       `Excluir o repertório "${pl.name}"? As cifras continuarão salvas no catálogo.`
     );
     if (!confirmed) return;
 
-    setBusyId(pl.id);
-    try {
-      const res = await fetch(`/api/playlists/${pl.id}`, {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        setPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
-      }
-    } finally {
-      setBusyId(null);
-    }
+    deleteLocalPlaylist(pl.id);
+    setPlaylists(mergePlaylists(listLocalPlaylists(), initialPlaylists));
+    flashFeedback(`Repertório "${pl.name}" removido.`);
   };
 
   return (
     <div className="mx-auto max-w-3xl space-y-6 px-4 pt-5 pb-24">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">Meus Repertórios</h1>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-2xl font-bold tracking-tight">Meus Repertórios</h1>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+            <Smartphone className="h-3.5 w-3.5" />
+            Salvo no seu dispositivo
+          </span>
+        </div>
         <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
           Crie listas para ensaios, rodas de violão ou shows, com ordem e tom
-          personalizados para cada música.
+          personalizados — sem precisar de conta ou login.
         </p>
       </div>
 
@@ -146,17 +132,20 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
         </div>
         <button
           type="submit"
-          disabled={creating || !name.trim()}
-          className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 text-sm font-bold text-white shadow-xs transition hover:bg-orange-500 disabled:opacity-50 sm:w-auto"
+          disabled={!name.trim()}
+          className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 text-sm font-bold text-white shadow-xs transition hover:bg-orange-500 active:scale-[0.99] disabled:opacity-50 sm:w-auto"
         >
-          {creating ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <Plus className="h-4 w-4" />
-          )}
+          <Plus className="h-4 w-4" />
           Criar Repertório
         </button>
       </form>
+
+      {feedback && (
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 py-2.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+          <Check className="h-4 w-4 shrink-0" />
+          <span>{feedback}</span>
+        </div>
+      )}
 
       {/* Playlists List */}
       <div className="space-y-3">
@@ -202,8 +191,7 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
                       </button>
                       <button
                         type="button"
-                        disabled={busyId === pl.id}
-                        onClick={() => handleSaveEdit(pl.id)}
+                        onClick={() => handleSaveEdit(pl)}
                         className="flex h-10 items-center gap-1 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white"
                       >
                         <Check className="h-4 w-4" />
@@ -243,7 +231,6 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
                       </button>
                       <button
                         type="button"
-                        disabled={busyId === pl.id}
                         onClick={() => handleDelete(pl)}
                         aria-label={`Excluir ${pl.name}`}
                         className="flex h-11 w-11 items-center justify-center rounded-xl text-zinc-500 hover:bg-red-500/10 hover:text-red-500"

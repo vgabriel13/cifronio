@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -13,28 +13,59 @@ import {
   X,
   Check,
   Music2,
+  ListMusic,
 } from "lucide-react";
-import type { PlaylistSongItem, PlaylistWithSongs, SongSummary } from "@/lib/types";
+import type { PlaylistWithSongs, SongSummary } from "@/lib/types";
 import {
   formatSemitoneDelta,
   inferAccidentalPreference,
   transposeKey,
 } from "@/lib/music/transpose";
+import {
+  addSongToLocalPlaylist,
+  getLocalPlaylistById,
+  removeSongFromLocalPlaylist,
+  reorderLocalPlaylistSongs,
+  subscribeLocalStore,
+  updateLocalPlaylistSongTranspose,
+} from "@/lib/storage/localUserStore";
 
 interface PlaylistDetailClientProps {
-  initialPlaylist: PlaylistWithSongs;
+  playlistId: string;
+  initialPlaylist: PlaylistWithSongs | null;
   allSongs: SongSummary[];
 }
 
 export function PlaylistDetailClient({
+  playlistId,
   initialPlaylist,
   allSongs,
 }: PlaylistDetailClientProps) {
-  const [items, setItems] = useState<PlaylistSongItem[]>(initialPlaylist.songs);
+  const [playlist, setPlaylist] = useState<PlaylistWithSongs | null>(
+    initialPlaylist
+  );
+  const [hydrated, setHydrated] = useState(Boolean(initialPlaylist));
   const [showPicker, setShowPicker] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerResults, setPickerResults] = useState<SongSummary[] | null>(null);
-  const [addingSongId, setAddingSongId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const sync = () => {
+      const local = getLocalPlaylistById(playlistId);
+      if (local) {
+        setPlaylist(local);
+      } else if (initialPlaylist) {
+        setPlaylist(initialPlaylist);
+      } else {
+        setPlaylist(null);
+      }
+      setHydrated(true);
+    };
+    sync();
+    return subscribeLocalStore(sync);
+  }, [playlistId, initialPlaylist]);
+
+  const items = useMemo(() => playlist?.songs ?? [], [playlist]);
 
   const songIdsInPlaylist = useMemo(
     () => new Set(items.map((it) => it.song_id)),
@@ -42,7 +73,7 @@ export function PlaylistDetailClient({
   );
 
   // If the catalog exceeds the initial 200-song batch, search dynamically via lightweight API
-  React.useEffect(() => {
+  useEffect(() => {
     if (!showPicker || allSongs.length < 200) {
       setPickerResults(null);
       return;
@@ -86,26 +117,22 @@ export function PlaylistDetailClient({
     });
   }, [allSongs, pickerQuery, pickerResults]);
 
-  const handleMove = async (index: number, direction: -1 | 1) => {
+  const handleMove = (index: number, direction: -1 | 1) => {
+    if (!playlist) return;
     const targetIndex = index + direction;
     if (targetIndex < 0 || targetIndex >= items.length) return;
 
     const next = [...items];
     const [moved] = next.splice(index, 1);
     next.splice(targetIndex, 0, moved);
-    const reindexed = next.map((item, idx) => ({ ...item, position: idx }));
-    setItems(reindexed);
+    const orderedIds = next.map((it) => it.song_id);
 
-    await fetch(`/api/playlists/${initialPlaylist.id}/songs`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        orderedSongIds: reindexed.map((it) => it.song_id),
-      }),
-    });
+    const updated = reorderLocalPlaylistSongs(playlist.id, orderedIds, playlist);
+    if (updated) setPlaylist(updated);
   };
 
-  const handleAdjustSemitones = async (songId: string, delta: number) => {
+  const handleAdjustSemitones = (songId: string, delta: number) => {
+    if (!playlist) return;
     const current = items.find((it) => it.song_id === songId);
     if (!current) return;
 
@@ -113,59 +140,53 @@ export function PlaylistDetailClient({
     if (nextSemi > 11) nextSemi = -11;
     if (nextSemi < -11) nextSemi = 11;
 
-    setItems((prev) =>
-      prev.map((it) =>
-        it.song_id === songId ? { ...it, transpose_semitones: nextSemi } : it
-      )
+    const updated = updateLocalPlaylistSongTranspose(
+      playlist.id,
+      songId,
+      nextSemi,
+      playlist
     );
-
-    await fetch(`/api/playlists/${initialPlaylist.id}/songs`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        songId,
-        transpose_semitones: nextSemi,
-      }),
-    });
+    if (updated) setPlaylist(updated);
   };
 
-  const handleRemove = async (songId: string) => {
-    setItems((prev) => prev.filter((it) => it.song_id !== songId));
-    await fetch(
-      `/api/playlists/${initialPlaylist.id}/songs?songId=${encodeURIComponent(songId)}`,
-      { method: "DELETE" }
+  const handleRemove = (songId: string) => {
+    if (!playlist) return;
+    const updated = removeSongFromLocalPlaylist(playlist.id, songId, playlist);
+    if (updated) setPlaylist(updated);
+  };
+
+  const handleAddSong = (song: SongSummary) => {
+    if (!playlist || songIdsInPlaylist.has(song.id)) return;
+    const updated = addSongToLocalPlaylist(playlist.id, song, 0, playlist);
+    if (updated) setPlaylist(updated);
+  };
+
+  if (!hydrated) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-12 text-center text-sm text-zinc-500">
+        Carregando repertório...
+      </div>
     );
-  };
+  }
 
-  const handleAddSong = async (song: SongSummary) => {
-    if (songIdsInPlaylist.has(song.id)) return;
-    setAddingSongId(song.id);
-    try {
-      const res = await fetch(`/api/playlists/${initialPlaylist.id}/songs`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          songId: song.id,
-          transpose_semitones: 0,
-        }),
-      });
-      if (res.ok) {
-        setItems((prev) => [
-          ...prev,
-          {
-            id: `temp-${song.id}`,
-            playlist_id: initialPlaylist.id,
-            song_id: song.id,
-            transpose_semitones: 0,
-            position: prev.length,
-            song,
-          },
-        ]);
-      }
-    } finally {
-      setAddingSongId(null);
-    }
-  };
+  if (!playlist) {
+    return (
+      <div className="mx-auto max-w-3xl space-y-4 px-4 py-12 text-center">
+        <ListMusic className="mx-auto h-10 w-10 text-zinc-400" />
+        <h1 className="text-xl font-bold">Repertório não encontrado</h1>
+        <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          Os repertórios ficam salvos localmente neste navegador/dispositivo.
+        </p>
+        <Link
+          href="/repertorios"
+          className="inline-flex h-11 items-center gap-2 rounded-xl bg-orange-600 px-5 text-sm font-bold text-white"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Voltar para Repertórios
+        </Link>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 px-4 pt-4 pb-28">
@@ -181,11 +202,11 @@ export function PlaylistDetailClient({
           </Link>
           <div className="min-w-0">
             <h1 className="truncate text-xl font-bold sm:text-2xl">
-              {initialPlaylist.name}
+              {playlist.name}
             </h1>
-            {initialPlaylist.description && (
+            {playlist.description && (
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                {initialPlaylist.description}
+                {playlist.description}
               </p>
             )}
             <p className="mt-1 text-xs font-medium text-zinc-500">
@@ -199,7 +220,7 @@ export function PlaylistDetailClient({
       <div className="grid grid-cols-2 gap-2.5">
         {items.length > 0 ? (
           <Link
-            href={`/cifra/${items[0].song.slug}?playlist=${initialPlaylist.id}`}
+            href={`/cifra/${items[0].song.slug}?playlist=${encodeURIComponent(playlist.id)}`}
             className="flex h-12 items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 text-sm font-bold text-white shadow-xs transition hover:bg-orange-500 active:scale-[0.99]"
           >
             <Play className="h-4 w-4 fill-current" />
@@ -247,7 +268,7 @@ export function PlaylistDetailClient({
               >
                 <div className="flex items-start justify-between gap-2">
                   <Link
-                    href={`/cifra/${item.song.slug}?playlist=${initialPlaylist.id}`}
+                    href={`/cifra/${item.song.slug}?playlist=${encodeURIComponent(playlist.id)}`}
                     className="flex min-w-0 flex-1 items-center gap-3"
                   >
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100 font-mono text-xs font-bold text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
@@ -342,6 +363,7 @@ export function PlaylistDetailClient({
               <button
                 type="button"
                 onClick={() => setShowPicker(false)}
+                aria-label="Fechar"
                 className="flex h-10 w-10 items-center justify-center rounded-full text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
               >
                 <X className="h-5 w-5" />
@@ -351,12 +373,23 @@ export function PlaylistDetailClient({
             <div className="relative mt-3">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400" />
               <input
-                type="search"
+                type="text"
+                inputMode="search"
                 value={pickerQuery}
                 onChange={(e) => setPickerQuery(e.target.value)}
                 placeholder="Filtrar catálogo..."
-                className="h-11 w-full rounded-xl border border-zinc-300 bg-stone-50 pr-3 pl-9 text-sm outline-none focus:border-orange-500 dark:border-zinc-700 dark:bg-zinc-950"
+                className="h-11 w-full rounded-xl border border-zinc-300 bg-stone-50 pr-10 pl-9 text-sm outline-none focus:border-orange-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
+              {pickerQuery && (
+                <button
+                  type="button"
+                  onClick={() => setPickerQuery("")}
+                  aria-label="Limpar filtro"
+                  className="absolute top-1/2 right-2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </div>
 
             <div className="mt-3 flex-1 space-y-2 overflow-y-auto pb-2">
@@ -366,7 +399,7 @@ export function PlaylistDetailClient({
                   <button
                     key={song.id}
                     type="button"
-                    disabled={alreadyIn || addingSongId === song.id}
+                    disabled={alreadyIn}
                     onClick={() => handleAddSong(song)}
                     className={`flex min-h-[56px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-left transition ${
                       alreadyIn

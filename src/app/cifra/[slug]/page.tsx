@@ -35,7 +35,7 @@ export default async function CifraPage({
   } | null = null;
 
   let loadedPlaylist: Awaited<ReturnType<typeof getPlaylistWithSongs>> = null;
-  if (playlistId) {
+  if (playlistId && !playlistId.startsWith("local-")) {
     loadedPlaylist = await getPlaylistWithSongs(playlistId);
     if (loadedPlaylist) {
       const idx = loadedPlaylist.songs.findIndex(
@@ -67,6 +67,7 @@ export default async function CifraPage({
   return (
     <CifraViewerClient
       song={song}
+      playlistIdParam={playlistId ?? null}
       playlistContext={playlistContext}
       suggestions={companion.suggestions}
       navQueues={companion.queues}

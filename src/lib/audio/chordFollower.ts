@@ -1,9 +1,15 @@
-import type { ContentBlock } from "@/lib/types";
+import type { AccidentalPreference, ContentBlock } from "@/lib/types";
 import {
   buildChordTemplate,
   type ChordTemplate,
 } from "@/lib/audio/chordTemplates";
-import { cosineSimilarity, type DetectedPitch } from "@/lib/audio/pitch";
+import type { DetectedPitch } from "@/lib/audio/pitch";
+import type { ChordFeatureFrame } from "@/lib/audio/chordFeatures";
+import {
+  predictChordML,
+  scoreExpectedChordWithML,
+  type MlChordPrediction,
+} from "@/lib/audio/mlChordClassifier";
 
 export interface ChordOccurrence {
   index: number;
@@ -26,38 +32,38 @@ export interface FollowerConfig {
 const SENSITIVITY_THRESHOLDS: Record<
   FollowerSensitivity,
   {
-    chromaThreshold: number;
+    matchThreshold: number;
     lookaheadThreshold: number;
     minRms: number;
-    monophonicClarity: number;
+    confirmScale: number;
   }
 > = {
   low: {
-    chromaThreshold: 0.72,
+    matchThreshold: 0.72,
     lookaheadThreshold: 0.80,
-    minRms: 0.025,
-    monophonicClarity: 0.82,
+    minRms: 0.028,
+    confirmScale: 1.25,
   },
   medium: {
-    chromaThreshold: 0.62,
-    lookaheadThreshold: 0.74,
-    minRms: 0.014,
-    monophonicClarity: 0.74,
+    matchThreshold: 0.62,
+    lookaheadThreshold: 0.73,
+    minRms: 0.018,
+    confirmScale: 1.0,
   },
   high: {
-    chromaThreshold: 0.52,
+    matchThreshold: 0.54,
     lookaheadThreshold: 0.66,
-    minRms: 0.008,
-    monophonicClarity: 0.65,
+    minRms: 0.012,
+    confirmScale: 0.85,
   },
 };
 
 export const DEFAULT_FOLLOWER_CONFIG: FollowerConfig = {
   sensitivity: "medium",
-  confirmMs: 160,
-  lookaheadConfirmMs: 360,
-  cooldownMs: 280,
-  repeatChordDelayMs: 850,
+  confirmMs: 210,
+  lookaheadConfirmMs: 400,
+  cooldownMs: 320,
+  repeatChordDelayMs: 920,
 };
 
 /**
@@ -105,10 +111,11 @@ export function flattenSongChords(
 }
 
 export interface FollowerFrameInput {
-  chroma: Float32Array;
+  features: ChordFeatureFrame;
   pitch: DetectedPitch | null;
   rms: number;
   timestampMs: number;
+  preference?: AccidentalPreference;
 }
 
 export interface FollowerStepResult {
@@ -118,13 +125,14 @@ export interface FollowerStepResult {
   currentScore: number;
   isCurrentMatching: boolean;
   accuracyPercent: number;
+  mlPrediction: MlChordPrediction;
 }
 
 /**
- * Real-time sequential chord score follower.
- * Tracks the musician's position along the ordered chord timeline, combining
- * polyphonic HPCP chromagram template matching with monophonic YIN pitch confirmation,
- * temporal smoothing, onset detection for repeated chords, and 1-step lookahead recovery.
+ * ML-powered real-time sequential chord score follower.
+ * Replaces fragile monophonic boosting with a trained neural chord classifier +
+ * polyphonic coverage guards so isolated root/3rd/5th notes and ambient room noise
+ * NEVER trigger false chord matches.
  */
 export class SequentialChordFollower {
   private timeline: ChordOccurrence[];
@@ -133,6 +141,7 @@ export class SequentialChordFollower {
   private activeIndex = 0;
   private matchedIndices = new Set<number>();
   private smoothedChroma = new Float32Array(12);
+  private smoothedBass = new Float32Array(12);
   private lastRms = 0;
 
   private currentMatchStartedAt: number | null = null;
@@ -177,6 +186,7 @@ export class SequentialChordFollower {
     this.activeIndex = 0;
     this.matchedIndices.clear();
     this.smoothedChroma.fill(0);
+    this.smoothedBass.fill(0);
     this.currentMatchStartedAt = null;
     this.lookaheadMatchStartedAt = null;
     this.lastAdvanceAt = -Infinity;
@@ -184,45 +194,77 @@ export class SequentialChordFollower {
     this.lastRms = 0;
   }
 
-  private scoreOccurrence(
-    occ: ChordOccurrence,
-    chroma: Float32Array,
-    pitch: DetectedPitch | null,
-    monophonicClarity: number
-  ): number {
-    const chromaScore = cosineSimilarity(chroma, occ.template.vector);
-
-    // Hybrid boost: if monophonic YIN detects the exact root or bass note cleanly
-    // (e.g. fingerstyle / arpeggio / single-note intro), blend it with chroma score
-    let monoBoost = 0;
-    if (pitch && pitch.clarity >= monophonicClarity) {
-      const targetBassOrRoot = occ.template.bassPc ?? occ.template.rootPc;
-      if (
-        pitch.pitchClass === occ.template.rootPc ||
-        pitch.pitchClass === targetBassOrRoot
-      ) {
-        monoBoost = 0.22;
-      } else if (occ.template.corePitchClasses.includes(pitch.pitchClass)) {
-        monoBoost = 0.1;
-      }
+  private buildSmoothedFrame(raw: ChordFeatureFrame): ChordFeatureFrame {
+    const alpha = 0.5;
+    for (let i = 0; i < 12; i++) {
+      this.smoothedChroma[i] =
+        alpha * raw.chroma[i] + (1 - alpha) * this.smoothedChroma[i];
+      this.smoothedBass[i] =
+        alpha * raw.bassChroma[i] + (1 - alpha) * this.smoothedBass[i];
     }
 
-    return Math.min(1, chromaScore + monoBoost);
+    // Re-normalize smoothed vectors while preserving instantaneous polyphony metrics
+    let cNormSq = 0;
+    let bNormSq = 0;
+    for (let i = 0; i < 12; i++) {
+      cNormSq += this.smoothedChroma[i] * this.smoothedChroma[i];
+      bNormSq += this.smoothedBass[i] * this.smoothedBass[i];
+    }
+    const cNorm = Math.sqrt(cNormSq);
+    const bNorm = Math.sqrt(bNormSq);
+    const normChroma = new Float32Array(12);
+    const normBass = new Float32Array(12);
+    if (cNorm > 1e-6) {
+      for (let i = 0; i < 12; i++) normChroma[i] = this.smoothedChroma[i] / cNorm;
+    }
+    if (bNorm > 1e-6) {
+      for (let i = 0; i < 12; i++) normBass[i] = this.smoothedBass[i] / bNorm;
+    }
+
+    return {
+      ...raw,
+      chroma: normChroma,
+      bassChroma: normBass,
+    };
   }
 
   public processFrame(input: FollowerFrameInput): FollowerStepResult {
-    const { chroma, pitch, rms, timestampMs } = input;
+    const { features, rms, timestampMs, preference = "sharp" } = input;
     const params = SENSITIVITY_THRESHOLDS[this.config.sensitivity];
-
-    // Exponential moving average on chroma to absorb transient pick noise
-    const alpha = 0.45;
-    for (let i = 0; i < 12; i++) {
-      this.smoothedChroma[i] =
-        alpha * chroma[i] + (1 - alpha) * this.smoothedChroma[i];
-    }
 
     const isOnset = rms > this.lastRms * 1.45 && rms >= params.minRms;
     this.lastRms = rms;
+
+    // Noise gate: reset smoothing slowly on silence so ghost chords don't linger
+    if (rms < params.minRms) {
+      for (let i = 0; i < 12; i++) {
+        this.smoothedChroma[i] *= 0.7;
+        this.smoothedBass[i] *= 0.7;
+      }
+      this.currentMatchStartedAt = null;
+      this.lookaheadMatchStartedAt = null;
+      return {
+        activeIndex: this.activeIndex,
+        matchedIndices: new Set(this.matchedIndices),
+        justMatchedIndex: null,
+        currentScore: 0,
+        isCurrentMatching: false,
+        accuracyPercent: this.computeAccuracy(),
+        mlPrediction: {
+          chordLabel: null,
+          rootPc: null,
+          qualityClass: "non_chord",
+          confidence: 0,
+          singleNoteProb: 0,
+          nonChordProb: 1,
+          rejectionReason: "noise",
+          probsByRoot: new Float32Array(12 * 8),
+        },
+      };
+    }
+
+    const smoothedFrame = this.buildSmoothedFrame(features);
+    const mlPrediction = predictChordML(smoothedFrame, preference);
 
     if (
       this.timeline.length === 0 ||
@@ -235,29 +277,15 @@ export class SequentialChordFollower {
         currentScore: 0,
         isCurrentMatching: false,
         accuracyPercent: this.computeAccuracy(),
-      };
-    }
-
-    // Noise gate
-    if (rms < params.minRms) {
-      this.currentMatchStartedAt = null;
-      this.lookaheadMatchStartedAt = null;
-      return {
-        activeIndex: this.activeIndex,
-        matchedIndices: new Set(this.matchedIndices),
-        justMatchedIndex: null,
-        currentScore: 0,
-        isCurrentMatching: false,
-        accuracyPercent: this.computeAccuracy(),
+        mlPrediction,
       };
     }
 
     const currentOcc = this.timeline[this.activeIndex];
-    const currentScore = this.scoreOccurrence(
-      currentOcc,
-      this.smoothedChroma,
-      pitch,
-      params.monophonicClarity
+    const currentScore = scoreExpectedChordWithML(
+      currentOcc.template,
+      smoothedFrame,
+      mlPrediction
     );
 
     const timeSinceAdvance = timestampMs - this.lastAdvanceAt;
@@ -265,7 +293,6 @@ export class SequentialChordFollower {
       this.lastMatchedChordName !== null &&
       this.lastMatchedChordName === currentOcc.chord;
 
-    // Prevent one sustained strum from double-triggering identical consecutive chords
     const requiredCooldown = isRepeatedChord
       ? isOnset
         ? this.config.cooldownMs
@@ -273,7 +300,10 @@ export class SequentialChordFollower {
       : this.config.cooldownMs;
 
     const inCooldown = timeSinceAdvance < requiredCooldown;
-    const meetsCurrent = currentScore >= params.chromaThreshold;
+    const meetsCurrent = currentScore >= params.matchThreshold;
+    const requiredConfirmMs = Math.round(
+      this.config.confirmMs * params.confirmScale
+    );
 
     let justMatchedIndex: number | null = null;
 
@@ -283,7 +313,7 @@ export class SequentialChordFollower {
       }
       this.lookaheadMatchStartedAt = null;
 
-      if (timestampMs - this.currentMatchStartedAt >= this.config.confirmMs) {
+      if (timestampMs - this.currentMatchStartedAt >= requiredConfirmMs) {
         justMatchedIndex = this.activeIndex;
         this.matchedIndices.add(this.activeIndex);
         this.lastMatchedChordName = currentOcc.chord;
@@ -299,20 +329,15 @@ export class SequentialChordFollower {
 
       // 1-step lookahead recovery if musician cleanly played the next chord in order
       const nextOcc = this.timeline[this.activeIndex + 1];
-      if (
-        !inCooldown &&
-        nextOcc &&
-        nextOcc.chord !== currentOcc.chord
-      ) {
-        const nextScore = this.scoreOccurrence(
-          nextOcc,
-          this.smoothedChroma,
-          pitch,
-          params.monophonicClarity
+      if (!inCooldown && nextOcc && nextOcc.chord !== currentOcc.chord) {
+        const nextScore = scoreExpectedChordWithML(
+          nextOcc.template,
+          smoothedFrame,
+          mlPrediction
         );
         if (
           nextScore >= params.lookaheadThreshold &&
-          nextScore > currentScore + 0.08
+          nextScore > currentScore + 0.1
         ) {
           if (this.lookaheadMatchStartedAt === null) {
             this.lookaheadMatchStartedAt = timestampMs;
@@ -346,6 +371,7 @@ export class SequentialChordFollower {
       currentScore,
       isCurrentMatching: meetsCurrent,
       accuracyPercent: this.computeAccuracy(),
+      mlPrediction,
     };
   }
 

@@ -6,10 +6,11 @@ import { transposeBlocks } from "@/lib/music/transpose";
 import {
   computeRms,
   detectPitchYIN,
-  extractChromaFromDbSpectrum,
   getTopChromaNotes,
   type DetectedPitch,
 } from "@/lib/audio/pitch";
+import { extractChordFeaturesFromDbSpectrum } from "@/lib/audio/chordFeatures";
+import { BeatTempoDetector } from "@/lib/audio/beatDetector";
 import {
   flattenSongChords,
   SequentialChordFollower,
@@ -32,11 +33,18 @@ export interface ChordAudioSyncState {
   sensitivity: FollowerSensitivity;
   applyCapoOffset: boolean;
   autoFollowScroll: boolean;
-  // Live DSP telemetry
+  // Live DSP & ML telemetry
   detectedPitch: DetectedPitch | null;
+  detectedChordLabel: string | null;
+  detectedChordConfidence: number;
+  rejectionReason: "single_note" | "noise" | null;
   activeNotes: string[];
   rmsLevel: number; // 0 .. 1 scaled for visual meter
   matchConfidence: number; // 0 .. 1 against expected chord
+  // Live rhythm telemetry (shared with dynamic scroll)
+  detectedBpm: number | null;
+  beatConfidence: number;
+  isAudioPlaying: boolean;
   // Sequential follower state
   timeline: ChordOccurrence[];
   activeChordIndex: number;
@@ -73,9 +81,21 @@ export function useChordAudioSync({
   const [detectedPitch, setDetectedPitch] = useState<DetectedPitch | null>(
     null
   );
+  const [detectedChordLabel, setDetectedChordLabel] = useState<string | null>(
+    null
+  );
+  const [detectedChordConfidence, setDetectedChordConfidence] =
+    useState<number>(0);
+  const [rejectionReason, setRejectionReason] = useState<
+    "single_note" | "noise" | null
+  >(null);
   const [activeNotes, setActiveNotes] = useState<string[]>([]);
   const [rmsLevel, setRmsLevel] = useState<number>(0);
   const [matchConfidence, setMatchConfidence] = useState<number>(0);
+
+  const [detectedBpm, setDetectedBpm] = useState<number | null>(null);
+  const [beatConfidence, setBeatConfidence] = useState<number>(0);
+  const [isAudioPlaying, setIsAudioPlaying] = useState<boolean>(false);
 
   const [activeChordIndex, setActiveChordIndex] = useState<number>(0);
   const [matchedIndices, setMatchedIndices] = useState<Set<number>>(
@@ -89,6 +109,7 @@ export function useChordAudioSync({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const followerRef = useRef<SequentialChordFollower | null>(null);
+  const beatDetectorRef = useRef<BeatTempoDetector>(new BeatTempoDetector());
   const accidentalPrefRef = useRef<AccidentalPreference>(accidentalPreference);
   const autoFollowRef = useRef<boolean>(autoFollowScroll);
   const lastUiPaintRef = useRef<number>(0);
@@ -147,8 +168,7 @@ export function useChordAudioSync({
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const viewportH = window.innerHeight;
-    // Keep active chord comfortably in the upper-middle third of screen
-    if (rect.top < 140 || rect.bottom > viewportH - 190) {
+    if (rect.top < 120 || rect.bottom > viewportH - 130) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, []);
@@ -172,15 +192,21 @@ export function useChordAudioSync({
     }
 
     analyserRef.current = null;
+    beatDetectorRef.current.reset();
     setIsListening(false);
     setIsStarting(false);
     setRmsLevel(0);
     setDetectedPitch(null);
+    setDetectedChordLabel(null);
+    setDetectedChordConfidence(0);
+    setRejectionReason(null);
     setActiveNotes([]);
     setMatchConfidence(0);
+    setDetectedBpm(null);
+    setBeatConfidence(0);
+    setIsAudioPlaying(false);
   }, []);
 
-  // Always clean up microphone stream on unmount
   useEffect(() => {
     return () => {
       stopListening();
@@ -201,7 +227,6 @@ export function useChordAudioSync({
     setIsStarting(true);
 
     try {
-      // Disable voice-call DSP so sustained acoustic guitar/cavaquinho chords aren't filtered out!
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: false,
@@ -223,15 +248,16 @@ export function useChordAudioSync({
 
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 8192; // ~5.4 Hz bin resolution at 44.1 kHz
-      analyser.smoothingTimeConstant = 0.25;
+      analyser.fftSize = 8192;
+      analyser.smoothingTimeConstant = 0.22;
       source.connect(analyser);
 
       streamRef.current = stream;
       audioCtxRef.current = audioCtx;
       analyserRef.current = analyser;
+      beatDetectorRef.current.reset();
 
-      const timeBuf = new Float32Array(2048); // Fast YIN window (~46ms at 44.1kHz)
+      const timeBuf = new Float32Array(2048);
       const freqBuf = new Float32Array(analyser.frequencyBinCount);
       const sampleRate = audioCtx.sampleRate;
       const fftSize = analyser.fftSize;
@@ -249,32 +275,54 @@ export function useChordAudioSync({
 
         const rms = computeRms(timeBuf);
         const pitch = detectPitchYIN(timeBuf, sampleRate, {
-          minRms: 0.008,
+          minRms: 0.015,
           preference: accidentalPrefRef.current,
         });
-        const chroma = extractChromaFromDbSpectrum(freqBuf, sampleRate, fftSize);
+        const features = extractChordFeaturesFromDbSpectrum(
+          freqBuf,
+          sampleRate,
+          fftSize
+        );
+        const beat = beatDetectorRef.current.processFrame(
+          freqBuf,
+          sampleRate,
+          fftSize,
+          rms,
+          now
+        );
 
         const step = follower.processFrame({
-          chroma,
+          features,
           pitch,
           rms,
           timestampMs: now,
+          preference: accidentalPrefRef.current,
         });
 
-        // Immediately reflect chord advances in UI; throttle meter updates to ~16fps
         const shouldPaint =
-          step.justMatchedIndex !== null || now - lastUiPaintRef.current >= 65;
+          step.justMatchedIndex !== null || now - lastUiPaintRef.current >= 70;
 
         if (shouldPaint) {
           lastUiPaintRef.current = now;
           setRmsLevel(Math.min(1, rms * 10));
           setDetectedPitch(pitch);
+          setDetectedChordLabel(step.mlPrediction.chordLabel);
+          setDetectedChordConfidence(step.mlPrediction.confidence);
+          setRejectionReason(step.mlPrediction.rejectionReason);
           setActiveNotes(
-            rms >= 0.008
-              ? getTopChromaNotes(chroma, accidentalPrefRef.current, 3, 0.3)
+            rms >= 0.015
+              ? getTopChromaNotes(
+                  features.chroma,
+                  accidentalPrefRef.current,
+                  4,
+                  0.28
+                )
               : []
           );
           setMatchConfidence(step.currentScore);
+          setDetectedBpm(beat.bpm);
+          setBeatConfidence(beat.confidence);
+          setIsAudioPlaying(beat.isPlaying);
 
           if (step.justMatchedIndex !== null) {
             setActiveChordIndex(step.activeIndex);
@@ -348,9 +396,15 @@ export function useChordAudioSync({
     applyCapoOffset,
     autoFollowScroll,
     detectedPitch,
+    detectedChordLabel,
+    detectedChordConfidence,
+    rejectionReason,
     activeNotes,
     rmsLevel,
     matchConfidence,
+    detectedBpm,
+    beatConfidence,
+    isAudioPlaying,
     timeline,
     activeChordIndex,
     matchedIndices,

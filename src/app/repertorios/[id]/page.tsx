@@ -1,4 +1,3 @@
-import { notFound } from "next/navigation";
 import { AppHeader } from "@/components/AppHeader";
 import { PlaylistDetailClient } from "@/components/PlaylistDetailClient";
 import {
@@ -15,20 +14,22 @@ export default async function RepertorioDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
+  const isLocalId = id.startsWith("local-");
+
   const [playlist, allSongs] = await Promise.all([
-    getPlaylistWithSongs(id),
+    isLocalId ? Promise.resolve(null) : getPlaylistWithSongs(id),
     listSongs({ limit: 200 }),
   ]);
-
-  if (!playlist) {
-    notFound();
-  }
 
   return (
     <div className="min-h-dvh">
       <AppHeader storageMode={getStorageMode()} />
       <main>
-        <PlaylistDetailClient initialPlaylist={playlist} allSongs={allSongs} />
+        <PlaylistDetailClient
+          playlistId={id}
+          initialPlaylist={playlist}
+          allSongs={allSongs}
+        />
       </main>
     </div>
   );
