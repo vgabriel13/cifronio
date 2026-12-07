@@ -9,6 +9,10 @@ import {
   getTopChromaNotes,
   type DetectedPitch,
 } from "@/lib/audio/pitch";
+import {
+  AmbientNoiseTracker,
+  computeMedianBandDb,
+} from "@/lib/audio/ambientNoise";
 import { extractChordFeaturesFromDbSpectrum } from "@/lib/audio/chordFeatures";
 import { BeatTempoDetector } from "@/lib/audio/beatDetector";
 import {
@@ -17,6 +21,12 @@ import {
   type ChordOccurrence,
   type FollowerSensitivity,
 } from "@/lib/audio/chordFollower";
+import {
+  getAudioCalibration,
+  getGlobalViewerPrefs,
+  saveGlobalViewerPrefs,
+  type AudioExecutionProfile,
+} from "@/lib/storage/localUserStore";
 
 export interface UseChordAudioSyncOptions {
   blocks: ContentBlock[];
@@ -29,8 +39,11 @@ export interface ChordAudioSyncState {
   isSupported: boolean;
   isListening: boolean;
   isStarting: boolean;
+  isCalibrating: boolean;
+  hasSavedCalibration: boolean;
   error: string | null;
   sensitivity: FollowerSensitivity;
+  executionProfile: AudioExecutionProfile;
   applyCapoOffset: boolean;
   autoFollowScroll: boolean;
   // Live DSP & ML telemetry
@@ -39,8 +52,8 @@ export interface ChordAudioSyncState {
   detectedChordConfidence: number;
   rejectionReason: "single_note" | "noise" | null;
   activeNotes: string[];
-  rmsLevel: number; // 0 .. 1 scaled for visual meter
-  matchConfidence: number; // 0 .. 1 against expected chord
+  rmsLevel: number;
+  matchConfidence: number;
   // Live rhythm telemetry (shared with dynamic scroll)
   detectedBpm: number | null;
   beatConfidence: number;
@@ -56,6 +69,7 @@ export interface ChordAudioSyncState {
   stopListening: () => void;
   toggleListening: () => Promise<void>;
   setSensitivity: (s: FollowerSensitivity) => void;
+  setExecutionProfile: (p: AudioExecutionProfile) => void;
   setApplyCapoOffset: (v: boolean) => void;
   setAutoFollowScroll: (v: boolean) => void;
   jumpToChord: (seqIndex: number) => void;
@@ -71,10 +85,14 @@ export function useChordAudioSync({
   const [isSupported, setIsSupported] = useState(true);
   const [isListening, setIsListening] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
+  const [isCalibrating, setIsCalibrating] = useState(false);
+  const [hasSavedCalibration, setHasSavedCalibration] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [sensitivity, setSensitivityState] =
     useState<FollowerSensitivity>("medium");
+  const [executionProfile, setExecutionProfileState] =
+    useState<AudioExecutionProfile>("strum");
   const [applyCapoOffset, setApplyCapoOffset] = useState<boolean>(capo > 0);
   const [autoFollowScroll, setAutoFollowScroll] = useState<boolean>(true);
 
@@ -103,19 +121,22 @@ export function useChordAudioSync({
   );
   const [accuracyPercent, setAccuracyPercent] = useState<number>(0);
 
-  // Refs for Web Audio pipeline & animation loop
   const audioCtxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const followerRef = useRef<SequentialChordFollower | null>(null);
   const beatDetectorRef = useRef<BeatTempoDetector>(new BeatTempoDetector());
+  const noiseTrackerRef = useRef<AmbientNoiseTracker>(new AmbientNoiseTracker());
+  const prevChromaRef = useRef<Float32Array | null>(null);
   const accidentalPrefRef = useRef<AccidentalPreference>(accidentalPreference);
   const autoFollowRef = useRef<boolean>(autoFollowScroll);
+  const executionProfileRef = useRef<AudioExecutionProfile>(executionProfile);
   const lastUiPaintRef = useRef<number>(0);
 
   accidentalPrefRef.current = accidentalPreference;
   autoFollowRef.current = autoFollowScroll;
+  executionProfileRef.current = executionProfile;
 
   useEffect(() => {
     const supported =
@@ -127,6 +148,13 @@ export function useChordAudioSync({
             .webkitAudioContext
       );
     setIsSupported(supported);
+
+    const cal = getAudioCalibration();
+    setHasSavedCalibration(Boolean(cal));
+    const prefs = getGlobalViewerPrefs();
+    const initialProfile =
+      prefs.executionProfile ?? cal?.executionProfile ?? "strum";
+    setExecutionProfileState(initialProfile);
   }, []);
 
   useEffect(() => {
@@ -145,9 +173,11 @@ export function useChordAudioSync({
     [transposedBlocks, acousticOffset]
   );
 
-  // Rebuild follower when song, transposition, or capo acoustic offset changes
   useEffect(() => {
-    const follower = new SequentialChordFollower(timeline, { sensitivity });
+    const follower = new SequentialChordFollower(timeline, {
+      sensitivity,
+      executionProfile: executionProfileRef.current,
+    });
     followerRef.current = follower;
     setActiveChordIndex(0);
     setMatchedIndices(new Set());
@@ -158,6 +188,13 @@ export function useChordAudioSync({
   const setSensitivity = useCallback((next: FollowerSensitivity) => {
     setSensitivityState(next);
     followerRef.current?.setSensitivity(next);
+  }, []);
+
+  const setExecutionProfile = useCallback((next: AudioExecutionProfile) => {
+    setExecutionProfileState(next);
+    followerRef.current?.setExecutionProfile(next);
+    noiseTrackerRef.current.setSnrMultiplier(next === "noisy" ? 3.2 : 2.5);
+    saveGlobalViewerPrefs({ executionProfile: next });
   }, []);
 
   const scrollToChordElement = useCallback((seqIndex: number) => {
@@ -192,9 +229,11 @@ export function useChordAudioSync({
     }
 
     analyserRef.current = null;
+    prevChromaRef.current = null;
     beatDetectorRef.current.reset();
     setIsListening(false);
     setIsStarting(false);
+    setIsCalibrating(false);
     setRmsLevel(0);
     setDetectedPitch(null);
     setDetectedChordLabel(null);
@@ -246,18 +285,44 @@ export function useChordAudioSync({
         await audioCtx.resume();
       }
 
+      // Bandpass front-end: removes 50/60Hz mains hum & high-frequency mic hiss before FFT
       const source = audioCtx.createMediaStreamSource(stream);
+      const highpass = audioCtx.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 68;
+      highpass.Q.value = 0.7;
+
+      const lowpass = audioCtx.createBiquadFilter();
+      lowpass.type = "lowpass";
+      lowpass.frequency.value = 2400;
+      lowpass.Q.value = 0.7;
+
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 8192;
-      analyser.smoothingTimeConstant = 0.22;
-      source.connect(analyser);
+      analyser.smoothingTimeConstant = 0.18;
+
+      source.connect(highpass);
+      highpass.connect(lowpass);
+      lowpass.connect(analyser);
+
+      const savedCal = getAudioCalibration();
+      setHasSavedCalibration(Boolean(savedCal));
+      noiseTrackerRef.current = new AmbientNoiseTracker({
+        calibration: savedCal,
+        snrMultiplier: executionProfileRef.current === "noisy" ? 3.2 : 2.5,
+      });
+      beatDetectorRef.current = new BeatTempoDetector({
+        noiseFloorRms: savedCal?.noiseFloorRms ?? 0.012,
+        snrMultiplier: executionProfileRef.current === "noisy" ? 3.2 : 2.6,
+      });
+      prevChromaRef.current = null;
 
       streamRef.current = stream;
       audioCtxRef.current = audioCtx;
       analyserRef.current = analyser;
-      beatDetectorRef.current.reset();
 
-      const timeBuf = new Float32Array(2048);
+      // 4096-sample time window enables sharp Goertzel CQT bass resolution (E2 vs F2!)
+      const timeBuf = new Float32Array(4096);
       const freqBuf = new Float32Array(analyser.frequencyBinCount);
       const sampleRate = audioCtx.sampleRate;
       const fftSize = analyser.fftSize;
@@ -273,49 +338,97 @@ export function useChordAudioSync({
         activeAnalyser.getFloatTimeDomainData(timeBuf);
         activeAnalyser.getFloatFrequencyData(freqBuf);
 
-        const rms = computeRms(timeBuf);
-        const pitch = detectPitchYIN(timeBuf, sampleRate, {
-          minRms: 0.015,
-          preference: accidentalPrefRef.current,
-        });
-        const features = extractChordFeaturesFromDbSpectrum(
-          freqBuf,
-          sampleRate,
-          fftSize
+        const recentTime = timeBuf.subarray(timeBuf.length - 2048);
+        const rms = computeRms(recentTime);
+        const medianDb = computeMedianBandDb(freqBuf, sampleRate, fftSize);
+        const noiseSnap = noiseTrackerRef.current.observe(rms, medianDb, now);
+        const dynamicRmsGate = noiseTrackerRef.current.getEffectiveRmsGate(
+          executionProfileRef.current === "noisy" ? 0.026 : 0.018
         );
+
         const beat = beatDetectorRef.current.processFrame(
           freqBuf,
           sampleRate,
           fftSize,
           rms,
-          now
+          now,
+          {
+            noiseFloorRms: noiseSnap.noiseFloorRms,
+            isCalibrating: noiseSnap.isCalibrating,
+          }
         );
 
-        const step = follower.processFrame({
-          features,
-          pitch,
-          rms,
-          timestampMs: now,
-          preference: accidentalPrefRef.current,
-        });
+        const pitch = noiseSnap.isCalibrating
+          ? null
+          : detectPitchYIN(recentTime, sampleRate, {
+              minRms: dynamicRmsGate,
+              preference: accidentalPrefRef.current,
+            });
+
+        const features = extractChordFeaturesFromDbSpectrum(
+          freqBuf,
+          sampleRate,
+          fftSize,
+          {
+            timeBuffer: timeBuf,
+            prevChroma: prevChromaRef.current,
+            bassCompensation: noiseSnap.bassCompensation,
+            tuningOffsetCents: noiseSnap.tuningOffsetCents,
+            ambientNoiseFloorDb: noiseSnap.noiseFloorDb,
+            ambientChromaFloor: noiseSnap.ambientChromaFloor,
+          }
+        );
+
+        if (rms >= dynamicRmsGate) {
+          prevChromaRef.current = features.chroma;
+        }
+
+        const step = noiseSnap.isCalibrating
+          ? {
+              activeIndex: follower.getActiveIndex(),
+              matchedIndices: follower.getMatchedIndices(),
+              justMatchedIndex: null,
+              currentScore: 0,
+              isCurrentMatching: false,
+              accuracyPercent: 0,
+              mlPrediction: {
+                chordLabel: null,
+                rootPc: null,
+                qualityClass: "non_chord" as const,
+                confidence: 0,
+                singleNoteProb: 0,
+                nonChordProb: 1,
+                rejectionReason: "noise" as const,
+                probsByRoot: new Float32Array(12 * 8),
+              },
+            }
+          : follower.processFrame({
+              features,
+              pitch,
+              rms,
+              timestampMs: now,
+              preference: accidentalPrefRef.current,
+              dynamicRmsGate,
+            });
 
         const shouldPaint =
           step.justMatchedIndex !== null || now - lastUiPaintRef.current >= 70;
 
         if (shouldPaint) {
           lastUiPaintRef.current = now;
+          setIsCalibrating(noiseSnap.isCalibrating);
           setRmsLevel(Math.min(1, rms * 10));
           setDetectedPitch(pitch);
           setDetectedChordLabel(step.mlPrediction.chordLabel);
           setDetectedChordConfidence(step.mlPrediction.confidence);
           setRejectionReason(step.mlPrediction.rejectionReason);
           setActiveNotes(
-            rms >= 0.015
+            !noiseSnap.isCalibrating && rms >= dynamicRmsGate
               ? getTopChromaNotes(
                   features.chroma,
                   accidentalPrefRef.current,
                   4,
-                  0.28
+                  0.26
                 )
               : []
           );
@@ -376,6 +489,7 @@ export function useChordAudioSync({
     const follower = followerRef.current;
     if (!follower) return;
     follower.reset();
+    prevChromaRef.current = null;
     setActiveChordIndex(0);
     setMatchedIndices(new Set());
     setAccuracyPercent(0);
@@ -391,8 +505,11 @@ export function useChordAudioSync({
     isSupported,
     isListening,
     isStarting,
+    isCalibrating,
+    hasSavedCalibration,
     error,
     sensitivity,
+    executionProfile,
     applyCapoOffset,
     autoFollowScroll,
     detectedPitch,
@@ -414,6 +531,7 @@ export function useChordAudioSync({
     stopListening,
     toggleListening,
     setSensitivity,
+    setExecutionProfile,
     setApplyCapoOffset,
     setAutoFollowScroll,
     jumpToChord,

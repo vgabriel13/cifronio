@@ -2,8 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ContentBlock } from "@/lib/types";
-import type { ScrollSpeedSetting } from "@/lib/storage/localUserStore";
+import {
+  getAudioCalibration,
+  type ScrollSpeedSetting,
+} from "@/lib/storage/localUserStore";
 import { computeRms } from "@/lib/audio/pitch";
+import {
+  AmbientNoiseTracker,
+  computeMedianBandDb,
+} from "@/lib/audio/ambientNoise";
 import { BeatTempoDetector } from "@/lib/audio/beatDetector";
 import {
   computeAdaptiveScrollPxPerSec,
@@ -13,7 +20,6 @@ import {
 export interface UseDynamicBeatScrollOptions {
   blocks: ContentBlock[];
   speed: ScrollSpeedSetting;
-  /** If chord audio sync is already listening, reuse its live BPM instead of opening a second mic stream */
   externalMicActive: boolean;
   externalBpm: number | null;
   externalBeatConfidence: number;
@@ -24,6 +30,7 @@ export interface DynamicBeatScrollState {
   isScrolling: boolean;
   liveBpm: number | null;
   isListeningTempo: boolean;
+  isCalibratingTempo: boolean;
   onBeatPulse: boolean;
   effectivePxPerSec: number;
   startScrolling: () => void;
@@ -42,7 +49,8 @@ export function useDynamicBeatScroll({
   const [isScrolling, setIsScrolling] = useState(false);
   const [internalBpm, setInternalBpm] = useState<number | null>(null);
   const [internalConfidence, setInternalConfidence] = useState(0);
-  const [internalPlaying, setInternalPlaying] = useState(true);
+  const [internalPlaying, setInternalPlaying] = useState(false);
+  const [internalCalibrating, setInternalCalibrating] = useState(false);
   const [internalMicActive, setInternalMicActive] = useState(false);
   const [onBeatPulse, setOnBeatPulse] = useState(false);
   const [effectivePxPerSec, setEffectivePxPerSec] = useState(0);
@@ -53,9 +61,9 @@ export function useDynamicBeatScroll({
   const beatStreamRef = useRef<MediaStream | null>(null);
   const beatAnalyserRef = useRef<AnalyserNode | null>(null);
   const beatDetectorRef = useRef<BeatTempoDetector>(new BeatTempoDetector());
+  const noiseTrackerRef = useRef<AmbientNoiseTracker>(new AmbientNoiseTracker());
   const beatRafRef = useRef<number | null>(null);
 
-  // Refs for smooth 60fps scroll loop without re-subscribing rAF on every BPM tick
   const liveParamsRef = useRef({
     speed,
     estimatedDurationSec,
@@ -92,8 +100,10 @@ export function useDynamicBeatScroll({
     beatAnalyserRef.current = null;
     beatDetectorRef.current.reset();
     setInternalMicActive(false);
+    setInternalCalibrating(false);
     setInternalBpm(null);
     setInternalConfidence(0);
+    setInternalPlaying(false);
     setOnBeatPulse(false);
   }, []);
 
@@ -125,15 +135,37 @@ export function useDynamicBeatScroll({
       if (ctx.state === "suspended") await ctx.resume();
 
       const source = ctx.createMediaStreamSource(stream);
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 68;
+      highpass.Q.value = 0.7;
+
+      const lowpass = ctx.createBiquadFilter();
+      lowpass.type = "lowpass";
+      lowpass.frequency.value = 2200;
+      lowpass.Q.value = 0.7;
+
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.2;
-      source.connect(analyser);
+      analyser.smoothingTimeConstant = 0.15;
+
+      source.connect(highpass);
+      highpass.connect(lowpass);
+      lowpass.connect(analyser);
+
+      const savedCal = getAudioCalibration();
+      noiseTrackerRef.current = new AmbientNoiseTracker({
+        calibration: savedCal,
+        snrMultiplier: savedCal?.executionProfile === "noisy" ? 3.2 : 2.6,
+      });
+      beatDetectorRef.current = new BeatTempoDetector({
+        noiseFloorRms: savedCal?.noiseFloorRms ?? 0.012,
+        snrMultiplier: savedCal?.executionProfile === "noisy" ? 3.2 : 2.6,
+      });
 
       beatStreamRef.current = stream;
       beatCtxRef.current = ctx;
       beatAnalyserRef.current = analyser;
-      beatDetectorRef.current.reset();
       setInternalMicActive(true);
 
       const timeBuf = new Float32Array(1024);
@@ -148,12 +180,19 @@ export function useDynamicBeatScroll({
         an.getFloatTimeDomainData(timeBuf);
         an.getFloatFrequencyData(freqBuf);
         const rms = computeRms(timeBuf);
+        const medianDb = computeMedianBandDb(freqBuf, sampleRate, fftSize);
+        const noiseSnap = noiseTrackerRef.current.observe(rms, medianDb, now);
+
         const est = beatDetectorRef.current.processFrame(
           freqBuf,
           sampleRate,
           fftSize,
           rms,
-          now
+          now,
+          {
+            noiseFloorRms: noiseSnap.noiseFloorRms,
+            isCalibrating: noiseSnap.isCalibrating,
+          }
         );
 
         if (est.onBeatPulse || now - lastPaint >= 120) {
@@ -161,6 +200,7 @@ export function useDynamicBeatScroll({
           setInternalBpm(est.bpm);
           setInternalConfidence(est.confidence);
           setInternalPlaying(est.isPlaying);
+          setInternalCalibrating(est.isCalibrating);
           setOnBeatPulse(est.onBeatPulse);
         }
 
@@ -169,12 +209,10 @@ export function useDynamicBeatScroll({
 
       beatRafRef.current = requestAnimationFrame(loop);
     } catch {
-      // Graceful fallback: dynamic scroll still adapts to viewport height & song length without mic
       setInternalMicActive(false);
     }
   }, [externalMicActive]);
 
-  // Manage internal rhythm microphone when scrolling in "dynamic" mode
   useEffect(() => {
     if (isScrolling && speed === "dynamic" && !externalMicActive) {
       void startInternalBeatMic();
@@ -195,7 +233,6 @@ export function useDynamicBeatScroll({
     };
   }, [stopInternalBeatMic]);
 
-  // Smooth sub-pixel rAF adaptive scrolling
   useEffect(() => {
     if (!isScrolling) {
       setEffectivePxPerSec(0);
@@ -274,6 +311,7 @@ export function useDynamicBeatScroll({
     isScrolling,
     liveBpm,
     isListeningTempo,
+    isCalibratingTempo: internalCalibrating,
     onBeatPulse,
     effectivePxPerSec,
     startScrolling,

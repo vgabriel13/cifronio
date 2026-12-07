@@ -93,6 +93,12 @@ const SENSITIVITY_LABELS: Record<FollowerSensitivity, string> = {
   high: "Alta",
 };
 
+const EXECUTION_PROFILE_LABELS = {
+  strum: "Batida",
+  fingerstyle: "Dedilhado",
+  noisy: "Ruidoso",
+} as const;
+
 function buildPlaylistNavQueue(
   playlist: PlaylistWithSongs,
   currentIndex: number
@@ -520,9 +526,11 @@ export function CifraViewerClient({
                 )}
                 <span>
                   {scrollSpeed === "dynamic"
-                    ? dynamicScroll.isScrolling && dynamicScroll.liveBpm
-                      ? `${dynamicScroll.liveBpm} BPM`
-                      : "Dinâm."
+                    ? dynamicScroll.isScrolling && dynamicScroll.isCalibratingTempo
+                      ? "Calib..."
+                      : dynamicScroll.isScrolling && dynamicScroll.liveBpm
+                        ? `${dynamicScroll.liveBpm} BPM`
+                        : "Dinâm."
                     : formatScrollSpeedLabel(scrollSpeed)}
                 </span>
               </button>
@@ -624,16 +632,18 @@ export function CifraViewerClient({
                     ))}
                   </div>
 
-                  {/* ML detected chord vs single note rejection feedback */}
+                  {/* ML detected chord vs single note rejection vs ambient calibration feedback */}
                   <span className="rounded-lg bg-white/85 px-2 py-0.5 font-mono text-[11px] font-bold text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
-                    {audioSync.detectedChordLabel
-                      ? `Ouvido: ${audioSync.detectedChordLabel} (${Math.round(
-                          audioSync.detectedChordConfidence * 100
-                        )}%)`
-                      : audioSync.rejectionReason === "single_note" &&
-                          audioSync.detectedPitch
-                        ? `Nota isolada (${audioSync.detectedPitch.noteName}) — toque o acorde`
-                        : "Aguardando acorde..."}
+                    {audioSync.isCalibrating
+                      ? "Calibrando ruído da sala..."
+                      : audioSync.detectedChordLabel
+                        ? `Ouvido: ${audioSync.detectedChordLabel} (${Math.round(
+                            audioSync.detectedChordConfidence * 100
+                          )}%)`
+                        : audioSync.rejectionReason === "single_note" &&
+                            audioSync.detectedPitch
+                          ? `Nota isolada (${audioSync.detectedPitch.noteName}) — toque o acorde`
+                          : "Aguardando acorde..."}
                   </span>
 
                   {audioSync.detectedBpm && (
@@ -678,6 +688,22 @@ export function CifraViewerClient({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const order = ["strum", "fingerstyle", "noisy"] as const;
+                      const next =
+                        order[
+                          (order.indexOf(audioSync.executionProfile) + 1) %
+                            order.length
+                        ];
+                      audioSync.setExecutionProfile(next);
+                    }}
+                    className="rounded-md border border-zinc-300 bg-white/80 px-1.5 py-0.5 font-semibold text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  >
+                    Modo: {EXECUTION_PROFILE_LABELS[audioSync.executionProfile]}
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {

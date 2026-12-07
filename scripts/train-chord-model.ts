@@ -1,20 +1,15 @@
 /**
- * Acoustic Corpus Generator & Neural Chord Classifier Trainer (Cifrônio ML Engine)
+ * Acoustic Corpus Generator & Neural Chord Classifier Trainer v2 (Cifrônio ML Engine)
  *
- * Generates a realistic multi-instrument plucked-string & acoustic corpus using:
- *  - Karplus-Strong physical string synthesis (nylon guitar, steel guitar, cavaquinho)
- *  - Multi-harmonic realistic guitar voicings (open, barre, inversions, capo, strum stagger)
- *  - Controlled detuning (+/-15 cents), pick attack transients & pink/white room noise
- *  - Dedicated negative corpora:
- *      * single_note (isolated root, 3rd, 5th, open/fretted strings with real overtones)
- *      * incomplete dyads (two notes without full triad definition)
- *      * noise_speech (ambient room noise, pink noise, vocal-like formants, body percussion)
- *      * hard-negative root rotations (relative minor/major, 5th, 3rd rotations)
- *
- * Trains a transposition-invariant 31 -> 36 -> 24 -> 8 MLP with Mini-Batch Adam + L2 decay
- * using the EXACT same DSP frontend (`extractChordFeaturesFromDbSpectrum`) that runs in the browser,
- * evaluates on a held-out test set (including single-note rejection rate), and exports weights to:
- *   src/lib/audio/trainedChordModel.ts
+ * Trains a 43 -> 52 -> 32 -> 8 transposition-invariant MLP using the EXACT browser DSP:
+ *  - High-resolution Goertzel bass CQT (73–330 Hz) + peak-picked HPCP + positive deltaChroma
+ *  - Realistic field conditions:
+ *      1) Clean multi-instrument chords (Karplus-Strong nylon, steel, cavaquinho, open/barre/inversions)
+ *      2) Crossfade / transition bleed samples (e.g. Am residual sustain bleeding into E7!)
+ *      3) Smartphone MEMS microphone EQ simulation (high-pass bass roll-off + weak fretted 3rd G#3)
+ *      4) Fingerpicked / arpeggiated chord spreads
+ *      5) Hard negatives: isolated single notes (root/3rd/5th), incomplete dyads,
+ *         60Hz hum + room noise + vocal formants + percussive hits, and wrong-root rotations.
  */
 
 import fs from "node:fs";
@@ -29,7 +24,6 @@ import {
 const SAMPLE_RATE = 44100;
 const FFT_SIZE = 8192;
 
-// 8 transposition-invariant classes
 const CLASS_NAMES = [
   "non_chord", // 0
   "single_note", // 1
@@ -42,10 +36,9 @@ const CLASS_NAMES = [
 ] as const;
 
 const NUM_CLASSES = CLASS_NAMES.length;
-const H1 = 36;
-const H2 = 24;
+const H1 = 52;
+const H2 = 32;
 
-// Deterministic PRNG (Mulberry32) for reproducible training
 function createRng(seed: number) {
   let a = seed >>> 0;
   return () => {
@@ -57,7 +50,7 @@ function createRng(seed: number) {
   };
 }
 
-const rng = createRng(20261207);
+const rng = createRng(20261208);
 const randRange = (lo: number, hi: number) => lo + rng() * (hi - lo);
 const randChoice = <T,>(arr: readonly T[]): T =>
   arr[Math.floor(rng() * arr.length)];
@@ -67,10 +60,23 @@ function midiToFreq(midi: number, detuneCents = 0): number {
 }
 
 /**
- * Physical-modeling Karplus-Strong plucked string + harmonic body synthesis.
- * Produces authentic nylon guitar, steel guitar, or cavaquinho string vibration
- * with natural overtone decay, slight inharmonicity, and strum onset staggering.
+ * Simple 1-pole high-pass filter simulating smartphone MEMS mic low-end roll-off (100–170 Hz).
  */
+function applyMemsMicHighPass(buf: Float32Array, cutoffHz: number): void {
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const dt = 1 / SAMPLE_RATE;
+  const alpha = rc / (rc + dt);
+  let prevY = 0;
+  let prevX = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const x = buf[i];
+    const y = alpha * (prevY + x - prevX);
+    buf[i] = y;
+    prevY = y;
+    prevX = x;
+  }
+}
+
 function synthPluckedString(
   freq: number,
   length: number,
@@ -81,8 +87,6 @@ function synthPluckedString(
 ): void {
   const period = Math.max(4, Math.round(SAMPLE_RATE / freq));
   const ring = new Float32Array(period);
-
-  // Excitation burst shaped by instrument brightness
   const brightness =
     instrument === "steel" ? 0.62 : instrument === "cavaquinho" ? 0.56 : 0.44;
   for (let i = 0; i < period; i++) {
@@ -90,8 +94,6 @@ function synthPluckedString(
     const smooth = Math.sin((2 * Math.PI * i) / period);
     ring[i] = (brightness * noise + (1 - brightness) * smooth) * amplitude;
   }
-
-  // Low-pass damping factor per cycle
   const decay =
     instrument === "steel"
       ? 0.9965
@@ -99,22 +101,16 @@ function synthPluckedString(
         ? 0.9945
         : 0.995;
   const lpBlend = instrument === "nylon" ? 0.55 : 0.45;
-
   let idx = 0;
   for (let n = startSample; n < length; n++) {
     const cur = ring[idx];
     const next = ring[(idx + 1) % period];
-    const filtered = decay * (lpBlend * cur + (1 - lpBlend) * next);
-    ring[idx] = filtered;
+    ring[idx] = decay * (lpBlend * cur + (1 - lpBlend) * next);
     out[n] += cur;
     idx = (idx + 1) % period;
   }
 }
 
-/**
- * Additive warm harmonic string synthesis (complements Karplus-Strong so the model
- * generalizes across both steady-state sustained rings and freshly plucked strums).
- */
 function synthHarmonicString(
   freq: number,
   length: number,
@@ -132,7 +128,6 @@ function synthHarmonicString(
   const inharm = instrument === "steel" ? 0.00035 : 0.00012;
   const phase0 = rng() * Math.PI * 2;
   const decayRate = randRange(1.2, 3.2);
-
   for (let n = startSample; n < length; n++) {
     const t = (n - startSample) / SAMPLE_RATE;
     const env = Math.exp(-decayRate * t);
@@ -147,18 +142,20 @@ function synthHarmonicString(
   }
 }
 
-function addRoomNoise(buf: Float32Array, noiseRms: number): void {
-  // Simple Paul Kellet pink-ish noise + white floor
+function addRoomNoise(buf: Float32Array, noiseRms: number, addHum = false): void {
   let b0 = 0;
   let b1 = 0;
   let b2 = 0;
+  const humAmp = addHum ? randRange(0.004, 0.02) : 0;
+  const humFreq = rng() < 0.5 ? 60 : 50;
   for (let i = 0; i < buf.length; i++) {
     const white = rng() * 2 - 1;
     b0 = 0.997 * b0 + white * 0.029;
     b1 = 0.985 * b1 + white * 0.032;
     b2 = 0.95 * b2 + white * 0.048;
     const pink = (b0 + b1 + b2 + white * 0.18) * 1.4;
-    buf[i] += pink * noiseRms;
+    const hum = humAmp > 0 ? humAmp * Math.sin((2 * Math.PI * humFreq * i) / SAMPLE_RATE) : 0;
+    buf[i] += pink * noiseRms + hum;
   }
 }
 
@@ -166,13 +163,11 @@ function synthVoiceOrPercussionNoise(length: number): Float32Array {
   const buf = new Float32Array(length);
   const mode = rng();
   if (mode < 0.35) {
-    // Pure pink/white ambient noise
-    addRoomNoise(buf, randRange(0.02, 0.12));
-  } else if (mode < 0.7) {
-    // Vocal formant-like signal (sung/spoken melody with vibrato + noise, no guitar chord)
-    const f0 = randRange(110, 320);
+    addRoomNoise(buf, randRange(0.012, 0.12), rng() < 0.5);
+  } else if (mode < 0.72) {
+    const f0 = randRange(110, 340);
     const vibRate = randRange(4.5, 6.5);
-    const vibDepth = randRange(0.01, 0.03);
+    const vibDepth = randRange(0.01, 0.032);
     const amp = randRange(0.12, 0.3);
     let phase = 0;
     for (let i = 0; i < length; i++) {
@@ -186,13 +181,12 @@ function synthVoiceOrPercussionNoise(length: number): Float32Array {
           0.25 * Math.sin(3 * phase) +
           0.12 * Math.sin(5 * phase));
     }
-    addRoomNoise(buf, randRange(0.015, 0.05));
+    addRoomNoise(buf, randRange(0.01, 0.045));
   } else {
-    // Guitar body thump / muted percussive strum (chuck)
     const hitCount = 1 + Math.floor(rng() * 3);
     for (let h = 0; h < hitCount; h++) {
       const start = Math.floor(rng() * (length - 1200));
-      const fBody = randRange(95, 160);
+      const fBody = randRange(90, 165);
       for (let i = start; i < Math.min(length, start + 1400); i++) {
         const dt = (i - start) / SAMPLE_RATE;
         const env = Math.exp(-dt * 38);
@@ -211,67 +205,82 @@ const CHORD_INTERVAL_TEMPLATES: Record<
   number,
   { required: number[]; optional: number[] }
 > = {
-  2: { required: [0, 4, 7], optional: [0, 7, 12, 2, 9] }, // major (+ add9 / 6)
-  3: { required: [0, 3, 7], optional: [0, 7, 10, 12, 2] }, // minor (+ m7 / m9)
+  2: { required: [0, 4, 7], optional: [0, 7, 12, 2, 9] }, // major
+  3: { required: [0, 3, 7], optional: [0, 7, 10, 12, 2] }, // minor
   4: { required: [0, 4, 7, 10], optional: [0, 12, 2] }, // dom7
   5: { required: [0, 4, 7, 11], optional: [0, 12, 2] }, // maj7
   6: { required: [0, 5, 7], optional: [0, 10, 12, 2] }, // sus4
-  7: { required: [0, 3, 6], optional: [9, 10, 12] }, // dim / m7b5
+  7: { required: [0, 3, 6], optional: [9, 10, 12] }, // dim
 };
 
-function buildRealisticGuitarVoicing(rootPc: number, classId: number): number[] {
+function buildRealisticGuitarVoicing(
+  rootPc: number,
+  classId: number
+): Array<{ midi: number; gain: number }> {
   const spec = CHORD_INTERVAL_TEMPLATES[classId];
-  const instrumentOctaveBase = randChoice([40, 43, 45, 48, 50]); // E2..D3 bass range
+  const instrumentOctaveBase = randChoice([40, 43, 45, 48, 50]);
   const rootBass =
     instrumentOctaveBase + ((rootPc - (instrumentOctaveBase % 12) + 12) % 12);
-
-  // Occasionally generate 1st or 2nd inversion (slash chords like D/F#, G/B)
   const useInversion = rng() < 0.22;
-  const midiNotes: number[] = [];
+  const notes: Array<{ midi: number; gain: number }> = [];
+
+  // Occasionally simulate weaker fretted 3rd (e.g. G#3 in open E7 vs loud open strings!)
+  const weakThird = rng() < 0.28;
 
   if (useInversion) {
     const invInterval = randChoice([spec.required[1], spec.required[2]]);
-    midiNotes.push(rootBass + invInterval - (invInterval > 5 ? 12 : 0));
-    midiNotes.push(rootBass + 12);
+    notes.push({
+      midi: rootBass + invInterval - (invInterval > 5 ? 12 : 0),
+      gain: randRange(0.85, 1.2),
+    });
+    notes.push({ midi: rootBass + 12, gain: randRange(0.8, 1.1) });
   } else {
-    midiNotes.push(rootBass);
+    notes.push({ midi: rootBass, gain: randRange(0.95, 1.3) });
   }
 
   for (const iv of spec.required) {
-    if (iv === 0 && !useInversion && rng() < 0.4) continue;
+    if (iv === 0 && !useInversion && rng() < 0.35) continue;
     const octaveShift = rng() < 0.55 ? 12 : 0;
     let m = rootBass + iv + octaveShift;
     while (m < 45) m += 12;
     while (m > 74) m -= 12;
-    midiNotes.push(m);
+    const isThird = iv === 3 || iv === 4;
+    const gain =
+      isThird && weakThird ? randRange(0.32, 0.55) : randRange(0.7, 1.25);
+    notes.push({ midi: m, gain });
   }
 
-  // Add 1–2 doubled strings (typical 5-6 string guitar strum)
   const extraCount = 1 + Math.floor(rng() * 2);
   for (let i = 0; i < extraCount; i++) {
     const iv = randChoice([...spec.required, ...spec.optional]);
     let m = rootBass + iv + randChoice([12, 24]);
     while (m > 76) m -= 12;
-    if (m >= 40) midiNotes.push(m);
+    if (m >= 40) notes.push({ midi: m, gain: randRange(0.6, 1.15) });
   }
 
-  return midiNotes.sort((a, b) => a - b);
+  return notes.sort((a, b) => a.midi - b.midi);
 }
 
-function synthAudioFromMidiNotes(midiNotes: number[]): Float32Array {
-  // Synthesize slightly longer than FFT_SIZE and take steady-state slice after pick transient
-  const preRoll = Math.floor(randRange(1200, 4800));
+function synthAudioFromNotes(
+  notes: Array<{ midi: number; gain: number }>,
+  options?: { arpeggio?: boolean; memsMic?: boolean }
+): Float32Array {
+  const preRoll = options?.arpeggio
+    ? Math.floor(randRange(2600, 5200))
+    : Math.floor(randRange(1000, 4400));
   const totalLen = preRoll + FFT_SIZE;
   const full = new Float32Array(totalLen);
   const instrument = randChoice(["nylon", "steel", "cavaquinho"] as const);
   const useKarplus = rng() < 0.65;
-  const strumStepSamples = Math.floor(randRange(160, 720));
-  const baseAmp = randRange(0.18, 0.42) / Math.sqrt(Math.max(1, midiNotes.length));
+  const strumStepSamples = options?.arpeggio
+    ? Math.floor(randRange(900, 1800))
+    : Math.floor(randRange(140, 680));
+  const baseAmp = randRange(0.18, 0.42) / Math.sqrt(Math.max(1, notes.length));
 
-  midiNotes.forEach((midi, idx) => {
-    const detune = randRange(-14, 14);
+  notes.forEach(({ midi, gain }, idx) => {
+    const detune = randRange(-15, 15);
     const freq = midiToFreq(midi, detune);
-    const amp = baseAmp * randRange(0.7, 1.3);
+    const amp = baseAmp * gain;
     const start = Math.min(preRoll - 200, idx * strumStepSamples);
     if (useKarplus) {
       synthPluckedString(freq, totalLen, instrument, amp, Math.max(0, start), full);
@@ -280,9 +289,11 @@ function synthAudioFromMidiNotes(midiNotes: number[]): Float32Array {
     }
   });
 
-  const slice = full.subarray(preRoll, preRoll + FFT_SIZE);
-  const copy = new Float32Array(slice);
-  addRoomNoise(copy, randRange(0.001, 0.028));
+  const copy = new Float32Array(full.subarray(preRoll, preRoll + FFT_SIZE));
+  if (options?.memsMic) {
+    applyMemsMicHighPass(copy, randRange(105, 168));
+  }
+  addRoomNoise(copy, randRange(0.001, 0.028), rng() < 0.25);
   return copy;
 }
 
@@ -294,29 +305,33 @@ interface Sample {
 
 function generateCorpus(): Sample[] {
   const samples: Sample[] = [];
-  console.log("Generating acoustic training corpus (Karplus-Strong + harmonic voicings + negatives)...");
+  console.log(
+    "Generating realistic field corpus v2 (Karplus-Strong + crossfade bleed + MEMS mic + arpeggios + negatives)..."
+  );
 
-  // 1. Polyphonic chords across all 12 roots and 6 qualities (+ hard-negative root rotations!)
   const chordClasses = [2, 3, 4, 5, 6, 7];
-  const examplesPerClass = 480; // 480 * 6 = 2880 chords -> with hard negatives ~11,500 vectors
 
+  // 1. Standard + MEMS + Arpeggiated polyphonic chords (460 per class = 2760 chords)
   for (const classId of chordClasses) {
-    for (let i = 0; i < examplesPerClass; i++) {
+    for (let i = 0; i < 460; i++) {
       const rootPc = i % 12;
       const voicing = buildRealisticGuitarVoicing(rootPc, classId);
-      const pcm = synthAudioFromMidiNotes(voicing);
+      const memsMic = rng() < 0.35;
+      const arpeggio = rng() < 0.16;
+      const pcm = synthAudioFromNotes(voicing, { memsMic, arpeggio });
       const db = computeDbSpectrumFromTimeDomain(pcm);
-      const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE);
+      const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE, {
+        timeBuffer: pcm.subarray(0, 4096),
+      });
 
-      // Positive sample at true root
       samples.push({
         x: buildRotatedFeatureVector(feat, rootPc),
         y: classId,
         tag: `chord_${CLASS_NAMES[classId]}`,
       });
 
-      // Hard-negative rotations: relative minor/major (+9/+3), 5th (+7), 3rd (+4), random
-      const hardOffsets = [3, 4, 7, 9, ((1 + Math.floor(rng() * 11)) % 12)];
+      // Hard-negative rotations
+      const hardOffsets = [3, 4, 5, 7, 9, ((1 + Math.floor(rng() * 11)) % 12)];
       const chosenNegs = new Set<number>();
       while (chosenNegs.size < 3) {
         const off = randChoice(hardOffsets);
@@ -325,64 +340,136 @@ function generateCorpus(): Sample[] {
       for (const negRoot of chosenNegs) {
         samples.push({
           x: buildRotatedFeatureVector(feat, negRoot),
-          y: 0, // non_chord at wrong root!
+          y: 0,
           tag: "hard_neg_rotation",
         });
       }
     }
   }
 
-  // 2. Single-note negatives (isolated root, 3rd, 5th — must NEVER trigger chord!)
-  const singleNoteCount = 1200;
-  for (let i = 0; i < singleNoteCount; i++) {
-    const pc = i % 12;
-    const octaveMidi = randChoice([40, 45, 50, 55, 59, 64]) + ((pc - 4 + 12) % 12);
-    const notes = rng() < 0.8 ? [octaveMidi] : [octaveMidi, octaveMidi + 12]; // single note or octave unison
-    const pcm = synthAudioFromMidiNotes(notes);
-    const db = computeDbSpectrumFromTimeDomain(pcm);
-    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE);
+  // 2. Crossfade / Transition-Bleed Chords (e.g. Am -> E7, G -> D7, C -> G/B, Dm -> A7!)
+  // Teaches the neural network to recognize the incoming chord even with 18%–45% tail of previous chord!
+  const crossfadePerClass = 220;
+  for (const classId of chordClasses) {
+    for (let i = 0; i < crossfadePerClass; i++) {
+      const targetRoot = i % 12;
+      // Common musical predecessor intervals: IV (+5), V (+7), vi (+9), ii (+2), iii (+4)
+      const prevRoot = (targetRoot + randChoice([5, 7, 9, 2, 4, 3])) % 12;
+      const prevClass = randChoice([2, 3, 4]);
 
-    // Evaluate from perspective where this note is root (0), major 3rd (-4), minor 3rd (-3), or 5th (-7)
+      const prevPcm = synthAudioFromNotes(
+        buildRealisticGuitarVoicing(prevRoot, prevClass)
+      );
+      const prevDb = computeDbSpectrumFromTimeDomain(prevPcm);
+      const prevFeat = extractChordFeaturesFromDbSpectrum(
+        prevDb,
+        SAMPLE_RATE,
+        FFT_SIZE,
+        { timeBuffer: prevPcm.subarray(0, 4096) }
+      );
+
+      const targetPcm = synthAudioFromNotes(
+        buildRealisticGuitarVoicing(targetRoot, classId),
+        { memsMic: rng() < 0.3 }
+      );
+
+      // Mix residual tail (18% - 45%) of previous chord into target chord
+      const bleedRatio = randRange(0.18, 0.45);
+      const mixed = new Float32Array(FFT_SIZE);
+      for (let n = 0; n < FFT_SIZE; n++) {
+        mixed[n] = targetPcm[n] + prevPcm[n] * bleedRatio;
+      }
+
+      const mixedDb = computeDbSpectrumFromTimeDomain(mixed);
+      const mixedFeat = extractChordFeaturesFromDbSpectrum(
+        mixedDb,
+        SAMPLE_RATE,
+        FFT_SIZE,
+        {
+          timeBuffer: mixed.subarray(0, 4096),
+          prevChroma: prevFeat.chroma,
+        }
+      );
+
+      // Positive: incoming target chord MUST be recognized despite tail bleed!
+      samples.push({
+        x: buildRotatedFeatureVector(mixedFeat, targetRoot),
+        y: classId,
+        tag: "crossfade_target",
+      });
+
+      // Hard negative: the fading previous chord must NOT win over the incoming chord!
+      if (prevRoot !== targetRoot) {
+        samples.push({
+          x: buildRotatedFeatureVector(mixedFeat, prevRoot),
+          y: 0,
+          tag: "crossfade_prev_neg",
+        });
+      }
+    }
+  }
+
+  // 3. Single-note negatives (isolated root, 3rd, 5th — must NEVER trigger chords!)
+  for (let i = 0; i < 1200; i++) {
+    const pc = i % 12;
+    const octaveMidi =
+      randChoice([40, 45, 50, 55, 59, 64]) + ((pc - 4 + 12) % 12);
+    const notes =
+      rng() < 0.8
+        ? [{ midi: octaveMidi, gain: 1.0 }]
+        : [
+            { midi: octaveMidi, gain: 1.0 },
+            { midi: octaveMidi + 12, gain: 0.7 },
+          ];
+    const pcm = synthAudioFromNotes(notes, { memsMic: rng() < 0.3 });
+    const db = computeDbSpectrumFromTimeDomain(pcm);
+    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE, {
+      timeBuffer: pcm.subarray(0, 4096),
+    });
+
     const perspectives = [0, 8, 9, 5];
-    const p1 = (pc + perspectives[i % 4]) % 12;
-    const p2 = (pc + perspectives[(i + 1) % 4]) % 12;
     samples.push({
-      x: buildRotatedFeatureVector(feat, p1),
-      y: 1, // single_note
+      x: buildRotatedFeatureVector(feat, (pc + perspectives[i % 4]) % 12),
+      y: 1,
       tag: "single_note",
     });
     samples.push({
-      x: buildRotatedFeatureVector(feat, p2),
-      y: 1, // single_note
+      x: buildRotatedFeatureVector(feat, (pc + perspectives[(i + 1) % 4]) % 12),
+      y: 1,
       tag: "single_note",
     });
   }
 
-  // 3. Incomplete 2-note dyads (root+5th or root+3rd without full triad) -> classified as single_note/incomplete
-  const dyadCount = 450;
-  for (let i = 0; i < dyadCount; i++) {
+  // 4. Incomplete dyads -> class 1
+  for (let i = 0; i < 450; i++) {
     const pc = i % 12;
     const base = 45 + pc;
     const interval = randChoice([3, 4, 7]);
-    const pcm = synthAudioFromMidiNotes([base, base + interval]);
+    const pcm = synthAudioFromNotes([
+      { midi: base, gain: 1.0 },
+      { midi: base + interval, gain: 0.9 },
+    ]);
     const db = computeDbSpectrumFromTimeDomain(pcm);
-    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE);
+    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE, {
+      timeBuffer: pcm.subarray(0, 4096),
+    });
     samples.push({
       x: buildRotatedFeatureVector(feat, pc),
-      y: 1, // incomplete/not full triad
+      y: 1,
       tag: "incomplete_dyad",
     });
   }
 
-  // 4. Ambient noise, pink noise, vocal formants, and percussive hits -> non_chord
-  const noiseCount = 900;
-  for (let i = 0; i < noiseCount; i++) {
+  // 5. Ambient noise, hum, vocal formants, percussion -> class 0
+  for (let i = 0; i < 1000; i++) {
     const pcm = synthVoiceOrPercussionNoise(FFT_SIZE);
     const db = computeDbSpectrumFromTimeDomain(pcm);
-    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE);
+    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, FFT_SIZE, {
+      timeBuffer: pcm.subarray(0, 4096),
+    });
     samples.push({
       x: buildRotatedFeatureVector(feat, i % 12),
-      y: 0, // non_chord
+      y: 0,
       tag: "noise_voice",
     });
   }
@@ -399,25 +486,20 @@ function generateCorpus(): Sample[] {
   return samples;
 }
 
-// ============================================================================
-// Pure TypeScript MLP Trainer (31 -> 36 ReLU -> 24 ReLU -> 8 Softmax) with Adam
-// ============================================================================
-
 interface MLPWeights {
-  w1: Float32Array; // H1 * IN
-  b1: Float32Array; // H1
-  w2: Float32Array; // H2 * H1
-  b2: Float32Array; // H2
-  w3: Float32Array; // OUT * H2
-  b3: Float32Array; // OUT
+  w1: Float32Array;
+  b1: Float32Array;
+  w2: Float32Array;
+  b2: Float32Array;
+  w3: Float32Array;
+  b3: Float32Array;
 }
 
 function initWeights(): MLPWeights {
   const initMat = (rows: number, cols: number) => {
     const arr = new Float32Array(rows * cols);
-    const scale = Math.sqrt(2 / cols); // He initialization for ReLU
+    const scale = Math.sqrt(2 / cols);
     for (let i = 0; i < arr.length; i++) {
-      // Box-Muller Gaussian
       const u1 = Math.max(1e-7, rng());
       const u2 = rng();
       const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
@@ -468,9 +550,55 @@ function forward(
     probsOut[i] = e;
     expSum += e;
   }
-  for (let i = 0; i < NUM_CLASSES; i++) {
-    probsOut[i] /= expSum;
+  for (let i = 0; i < NUM_CLASSES; i++) probsOut[i] /= expSum;
+}
+
+function evaluate(w: MLPWeights, dataset: Sample[]) {
+  const h1 = new Float32Array(H1);
+  const h2 = new Float32Array(H2);
+  const probs = new Float32Array(NUM_CLASSES);
+
+  let correct = 0;
+  let chordTotal = 0;
+  let chordCorrect = 0;
+  let crossTotal = 0;
+  let crossCorrect = 0;
+  let singleTotal = 0;
+  let singleRejected = 0;
+  let noiseTotal = 0;
+  let noiseRejected = 0;
+
+  for (const s of dataset) {
+    forward(w, s.x, h1, h2, probs);
+    let pred = 0;
+    for (let c = 1; c < NUM_CLASSES; c++) {
+      if (probs[c] > probs[pred]) pred = c;
+    }
+    if (pred === s.y) correct++;
+
+    if (s.tag === "crossfade_target") {
+      crossTotal++;
+      if (pred === s.y) crossCorrect++;
+    }
+    if (s.y >= 2) {
+      chordTotal++;
+      if (pred === s.y) chordCorrect++;
+    } else if (s.tag === "single_note") {
+      singleTotal++;
+      if (pred < 2) singleRejected++;
+    } else if (s.tag === "noise_voice") {
+      noiseTotal++;
+      if (pred < 2) noiseRejected++;
+    }
   }
+
+  return {
+    accuracy: correct / Math.max(1, dataset.length),
+    chordAcc: chordCorrect / Math.max(1, chordTotal),
+    crossfadeAcc: crossCorrect / Math.max(1, crossTotal),
+    singleNoteRej: singleRejected / Math.max(1, singleTotal),
+    noiseRej: noiseRejected / Math.max(1, noiseTotal),
+  };
 }
 
 function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
@@ -480,21 +608,23 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
   const m = params.map((p) => new Float32Array(p.length));
   const v = params.map((p) => new Float32Array(p.length));
 
-  // Class weights to slightly emphasize chord precision & single-note rejection
   const classCounts = new Float32Array(NUM_CLASSES);
   for (const s of train) classCounts[s.y]++;
   const avgCount = train.length / NUM_CLASSES;
   const classWeights = new Float32Array(NUM_CLASSES);
   for (let c = 0; c < NUM_CLASSES; c++) {
-    classWeights[c] = Math.min(2.4, Math.max(0.55, Math.sqrt(avgCount / Math.max(1, classCounts[c]))));
+    classWeights[c] = Math.min(
+      2.4,
+      Math.max(0.55, Math.sqrt(avgCount / Math.max(1, classCounts[c])))
+    );
   }
-  // Extra weight on rejecting single_note so isolated root/3rd/5th are never mistaken for chords
   classWeights[1] *= 1.25;
+  classWeights[4] *= 1.1; // Slight emphasis on dom7 clarity (E7, A7, D7, G7)
 
-  const epochs = 42;
+  const epochs = 44;
   const batchSize = 64;
-  const baseLr = 0.0045;
-  const l2 = 0.0004;
+  const baseLr = 0.004;
+  const l2 = 0.00035;
   const beta1 = 0.9;
   const beta2 = 0.999;
   const eps = 1e-8;
@@ -510,7 +640,6 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
   let bestSnapshot: MLPWeights | null = null;
 
   for (let epoch = 1; epoch <= epochs; epoch++) {
-    // Shuffle train indices
     for (let i = train.length - 1; i > 0; i--) {
       const j = Math.floor(rng() * (i + 1));
       const tmp = train[i];
@@ -518,7 +647,8 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
       train[j] = tmp;
     }
 
-    const lr = baseLr * (0.1 + 0.9 * 0.5 * (1 + Math.cos((Math.PI * epoch) / epochs)));
+    const lr =
+      baseLr * (0.1 + 0.9 * 0.5 * (1 + Math.cos((Math.PI * epoch) / epochs)));
     let epochLoss = 0;
 
     for (let start = 0; start < train.length; start += batchSize) {
@@ -533,7 +663,6 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
         const cw = classWeights[s.y];
         epochLoss += -cw * Math.log(Math.max(1e-7, probs[s.y]));
 
-        // dLogits
         dh2.fill(0);
         for (let c = 0; c < NUM_CLASSES; c++) {
           const dLogit = cw * (probs[c] - (c === s.y ? 1 : 0));
@@ -568,7 +697,6 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
         }
       }
 
-      // Adam update
       step++;
       const bc1 = 1 - Math.pow(beta1, step);
       const bc2 = 1 - Math.pow(beta2, step);
@@ -591,20 +719,20 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
     }
 
     if (epoch === 1 || epoch % 6 === 0 || epoch === epochs) {
-      const valMetrics = evaluate(w, val);
+      const vm = evaluate(w, val);
       console.log(
         `Epoch ${String(epoch).padStart(2, " ")}/${epochs} | loss=${(
           epochLoss / train.length
-        ).toFixed(4)} | val_acc=${(valMetrics.accuracy * 100).toFixed(
+        ).toFixed(4)} | val_acc=${(vm.accuracy * 100).toFixed(
           2
-        )}% | chord_acc=${(valMetrics.chordAcc * 100).toFixed(
+        )}% | chord=${(vm.chordAcc * 100).toFixed(2)}% | crossfade=${(
+          vm.crossfadeAcc * 100
+        ).toFixed(2)}% | single_rej=${(vm.singleNoteRej * 100).toFixed(
           2
-        )}% | single_note_rej=${(valMetrics.singleNoteRej * 100).toFixed(
-          2
-        )}% | noise_rej=${(valMetrics.noiseRej * 100).toFixed(2)}%`
+        )}% | noise_rej=${(vm.noiseRej * 100).toFixed(2)}%`
       );
-      if (valMetrics.accuracy > bestValAcc) {
-        bestValAcc = valMetrics.accuracy;
+      if (vm.accuracy > bestValAcc) {
+        bestValAcc = vm.accuracy;
         bestSnapshot = {
           w1: new Float32Array(w.w1),
           b1: new Float32Array(w.b1),
@@ -618,48 +746,6 @@ function trainMLP(train: Sample[], val: Sample[]): MLPWeights {
   }
 
   return bestSnapshot ?? w;
-}
-
-function evaluate(w: MLPWeights, dataset: Sample[]) {
-  const h1 = new Float32Array(H1);
-  const h2 = new Float32Array(H2);
-  const probs = new Float32Array(NUM_CLASSES);
-
-  let correct = 0;
-  let chordTotal = 0;
-  let chordCorrect = 0;
-  let singleTotal = 0;
-  let singleRejected = 0;
-  let noiseTotal = 0;
-  let noiseRejected = 0;
-
-  for (const s of dataset) {
-    forward(w, s.x, h1, h2, probs);
-    let pred = 0;
-    for (let c = 1; c < NUM_CLASSES; c++) {
-      if (probs[c] > probs[pred]) pred = c;
-    }
-    if (pred === s.y) correct++;
-
-    if (s.y >= 2) {
-      chordTotal++;
-      if (pred === s.y) chordCorrect++;
-    } else if (s.tag === "single_note") {
-      singleTotal++;
-      // Rejected as a chord if predicted non_chord (0) or single_note (1)
-      if (pred < 2) singleRejected++;
-    } else if (s.tag === "noise_voice") {
-      noiseTotal++;
-      if (pred < 2) noiseRejected++;
-    }
-  }
-
-  return {
-    accuracy: correct / Math.max(1, dataset.length),
-    chordAcc: chordCorrect / Math.max(1, chordTotal),
-    singleNoteRej: singleRejected / Math.max(1, singleTotal),
-    noiseRej: noiseRejected / Math.max(1, noiseTotal),
-  };
 }
 
 function roundArr(arr: Float32Array): number[] {
@@ -679,18 +765,19 @@ function main() {
   );
 
   const weights = trainMLP(trainSet, valSet);
-  const testMetrics = evaluate(weights, testSet);
+  const tm = evaluate(weights, testSet);
 
-  console.log("\n=== HELD-OUT TEST EVALUATION ===");
-  console.log(`Overall 8-class Accuracy : ${(testMetrics.accuracy * 100).toFixed(2)}%`);
-  console.log(`Polyphonic Chord Accuracy: ${(testMetrics.chordAcc * 100).toFixed(2)}%`);
-  console.log(`Single-Note Rejection    : ${(testMetrics.singleNoteRej * 100).toFixed(2)}%`);
-  console.log(`Noise/Voice Rejection    : ${(testMetrics.noiseRej * 100).toFixed(2)}%`);
+  console.log("\n=== HELD-OUT TEST EVALUATION (ML v2) ===");
+  console.log(`Overall 8-class Accuracy : ${(tm.accuracy * 100).toFixed(2)}%`);
+  console.log(`Polyphonic Chord Accuracy: ${(tm.chordAcc * 100).toFixed(2)}%`);
+  console.log(`Crossfade Transition Acc : ${(tm.crossfadeAcc * 100).toFixed(2)}%`);
+  console.log(`Single-Note Rejection    : ${(tm.singleNoteRej * 100).toFixed(2)}%`);
+  console.log(`Noise/Voice Rejection    : ${(tm.noiseRej * 100).toFixed(2)}%`);
 
   const outPath = path.resolve("src/lib/audio/trainedChordModel.ts");
-  const content = `// Auto-generated by scripts/train-chord-model.ts — DO NOT EDIT MANUALLY
-// Trained on ${corpus.length} multi-instrument Karplus-Strong & harmonic acoustic samples
-// Held-out test metrics: overall=${(testMetrics.accuracy * 100).toFixed(2)}%, polyphonic_chord=${(testMetrics.chordAcc * 100).toFixed(2)}%, single_note_rejection=${(testMetrics.singleNoteRej * 100).toFixed(2)}%, noise_rejection=${(testMetrics.noiseRej * 100).toFixed(2)}%
+  const content = `// Auto-generated by scripts/train-chord-model.ts (ML Engine v2) — DO NOT EDIT MANUALLY
+// Trained on ${corpus.length} multi-instrument Karplus-Strong, Crossfade-Bleed, MEMS-Mic & Arpeggio samples
+// Held-out test metrics: overall=${(tm.accuracy * 100).toFixed(2)}%, chord=${(tm.chordAcc * 100).toFixed(2)}%, crossfade=${(tm.crossfadeAcc * 100).toFixed(2)}%, single_note_rej=${(tm.singleNoteRej * 100).toFixed(2)}%, noise_rej=${(tm.noiseRej * 100).toFixed(2)}%
 
 export const CHORD_ML_CLASSES = [
   "non_chord",
@@ -706,15 +793,17 @@ export const CHORD_ML_CLASSES = [
 export type ChordMlClass = (typeof CHORD_ML_CLASSES)[number];
 
 export const CHORD_ML_META = {
+  version: 2,
   inputDim: ${ML_FEATURE_DIM},
   hidden1: ${H1},
   hidden2: ${H2},
   numClasses: ${NUM_CLASSES},
   corpusSize: ${corpus.length},
-  testAccuracy: ${Number(testMetrics.accuracy.toFixed(4))},
-  chordAccuracy: ${Number(testMetrics.chordAcc.toFixed(4))},
-  singleNoteRejection: ${Number(testMetrics.singleNoteRej.toFixed(4))},
-  noiseRejection: ${Number(testMetrics.noiseRej.toFixed(4))},
+  testAccuracy: ${Number(tm.accuracy.toFixed(4))},
+  chordAccuracy: ${Number(tm.chordAcc.toFixed(4))},
+  crossfadeAccuracy: ${Number(tm.crossfadeAcc.toFixed(4))},
+  singleNoteRejection: ${Number(tm.singleNoteRej.toFixed(4))},
+  noiseRejection: ${Number(tm.noiseRej.toFixed(4))},
 } as const;
 
 export const CHORD_ML_WEIGHTS = {
@@ -728,7 +817,9 @@ export const CHORD_ML_WEIGHTS = {
 `;
 
   fs.writeFileSync(outPath, content, "utf8");
-  console.log(`\nExported trained ML model to ${outPath} (${(content.length / 1024).toFixed(1)} KB)`);
+  console.log(
+    `\nExported trained ML v2 model to ${outPath} (${(content.length / 1024).toFixed(1)} KB)`
+  );
 }
 
 main();

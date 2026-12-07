@@ -10,7 +10,28 @@ const PLAYLISTS_KEY = "cifronio:local:playlists:v1";
 const DELETED_PLAYLISTS_KEY = "cifronio:local:deleted_playlists:v1";
 const SONG_MEMORY_KEY = "cifronio:local:song_memory:v1";
 const VIEWER_PREFS_KEY = "cifronio:local:viewer_prefs:v1";
+const AUDIO_CALIBRATION_KEY = "cifronio:local:audio_calibration:v1";
 const STORE_EVENT = "cifronio:local-store-changed";
+
+export type AudioExecutionProfile = "strum" | "fingerstyle" | "noisy";
+
+export interface AudioCalibrationProfile {
+  /** Measured quiet room RMS floor (e.g. 0.008..0.035) */
+  noiseFloorRms: number;
+  /** Average quiet room floor in dB across musical band (e.g. -65..-45) */
+  noiseFloorDb: number;
+  /** 12-bin average ambient pitch-class leakage in quiet room (for spectral subtraction) */
+  ambientChromaFloor: number[];
+  /** Typical instrument strumming RMS measured during chord calibration */
+  instrumentRms: number;
+  /** Low-frequency MEMS mic compensation multiplier (1.0 = flat, up to 1.8 = boosts weak bass strings like E2) */
+  bassCompensation: number;
+  /** Estimated guitar tuning offset in cents (-40..+40) */
+  tuningOffsetCents: number;
+  /** Preferred execution mode */
+  executionProfile: AudioExecutionProfile;
+  calibratedAt: string;
+}
 
 export type ScrollSpeedSetting =
   | "dynamic"
@@ -34,6 +55,8 @@ export interface GlobalViewerPrefs {
   fontSizePx?: number;
   userFontOverride?: boolean;
   wrapToFit?: boolean;
+  calibrationCardDismissed?: boolean;
+  executionProfile?: AudioExecutionProfile;
 }
 
 function isBrowser(): boolean {
@@ -63,7 +86,8 @@ export function subscribeLocalStore(listener: () => void): () => void {
       !e.key ||
       e.key === PLAYLISTS_KEY ||
       e.key === SONG_MEMORY_KEY ||
-      e.key === VIEWER_PREFS_KEY
+      e.key === VIEWER_PREFS_KEY ||
+      e.key === AUDIO_CALIBRATION_KEY
     ) {
       listener();
     }
@@ -487,7 +511,41 @@ export function saveGlobalViewerPrefs(patch: GlobalViewerPrefs): void {
       VIEWER_PREFS_KEY,
       JSON.stringify({ ...prev, ...patch })
     );
+    notifyStoreChange();
   } catch {
     // Ignore quota errors
+  }
+}
+
+export function getAudioCalibration(): AudioCalibrationProfile | null {
+  if (!isBrowser()) return null;
+  try {
+    const raw = window.localStorage.getItem(AUDIO_CALIBRATION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.noiseFloorRms !== "number") return null;
+    return parsed as AudioCalibrationProfile;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAudioCalibration(profile: AudioCalibrationProfile): void {
+  if (!isBrowser()) return;
+  try {
+    window.localStorage.setItem(AUDIO_CALIBRATION_KEY, JSON.stringify(profile));
+    notifyStoreChange();
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function clearAudioCalibration(): void {
+  if (!isBrowser()) return;
+  try {
+    window.localStorage.removeItem(AUDIO_CALIBRATION_KEY);
+    notifyStoreChange();
+  } catch {
+    // Ignore errors
   }
 }

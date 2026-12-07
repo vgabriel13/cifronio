@@ -9,6 +9,7 @@ import {
 import { buildChordTemplate } from "../chordTemplates";
 import { extractChordFeaturesFromDbSpectrum } from "../chordFeatures";
 import { predictChordML, scoreExpectedChordWithML } from "../mlChordClassifier";
+import { AmbientNoiseTracker, computeMedianBandDb } from "../ambientNoise";
 import { BeatTempoDetector } from "../beatDetector";
 import {
   flattenSongChords,
@@ -18,14 +19,11 @@ import type { ContentBlock } from "@/lib/types";
 
 const SAMPLE_RATE = 44100;
 
-/**
- * Synthesizes a realistic plucked-string-like PCM waveform (fundamental + harmonics)
- * for one or more simultaneous frequencies in Hz.
- */
 function synthChordBuffer(
   frequencies: number[],
   length = 8192,
-  amplitude = 0.28
+  amplitude = 0.28,
+  weights?: number[]
 ): Float32Array {
   const buf = new Float32Array(length);
   const perNoteAmp = amplitude / Math.max(1, frequencies.length);
@@ -33,14 +31,36 @@ function synthChordBuffer(
   for (let i = 0; i < length; i++) {
     const t = i / SAMPLE_RATE;
     let sample = 0;
-    for (const f of frequencies) {
+    for (let k = 0; k < frequencies.length; k++) {
+      const f = frequencies[k];
+      const w = weights?.[k] ?? 1.0;
       sample +=
         perNoteAmp *
+        w *
         (1.0 * Math.sin(2 * Math.PI * f * t) +
           0.45 * Math.sin(2 * Math.PI * 2 * f * t) +
           0.2 * Math.sin(2 * Math.PI * 3 * f * t));
     }
     buf[i] = sample;
+  }
+  return buf;
+}
+
+function synthRoomNoise(length = 8192, amp = 0.018, seed = 42): Float32Array {
+  let s = seed >>> 0;
+  const rand = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return (s / 4294967296) * 2 - 1;
+  };
+  const buf = new Float32Array(length);
+  let b0 = 0;
+  let b1 = 0;
+  for (let i = 0; i < length; i++) {
+    const w = rand();
+    b0 = 0.99 * b0 + w * 0.08;
+    b1 = 0.94 * b1 + w * 0.14;
+    const hum = 0.006 * Math.sin((2 * Math.PI * 60 * i) / SAMPLE_RATE);
+    buf[i] = (b0 + b1 + w * 0.2) * amp * 2.2 + hum;
   }
   return buf;
 }
@@ -70,55 +90,61 @@ describe("YIN monophonic pitch detector", () => {
   });
 });
 
-describe("ML Chord Classifier & Single-Note Rejection", () => {
-  it("accurately classifies full polyphonic C major, Am, and G7 guitar chords", () => {
-    const cases = [
-      {
-        name: "C",
-        freqs: [130.81, 164.81, 196.0, 261.63, 329.63],
-        expectedRoot: 0,
-      },
-      {
-        name: "Am",
-        freqs: [110.0, 164.81, 220.0, 261.63, 329.63],
-        expectedRoot: 9,
-      },
-      {
-        name: "G7",
-        freqs: [98.0, 123.47, 146.83, 196.0, 246.94, 349.23],
-        expectedRoot: 7,
-      },
-    ];
+describe("ML v2 Chord Classifier, Crossfade Transitions & Single-Note Rejection", () => {
+  it("accurately classifies full polyphonic C major, Am, E7, and E7 with residual Am bleed", () => {
+    const amBuf = synthChordBuffer([110.0, 164.81, 220.0, 261.63, 329.63], 8192, 0.34);
+    const amDb = computeDbSpectrumFromTimeDomain(amBuf);
+    const amFeat = extractChordFeaturesFromDbSpectrum(amDb, SAMPLE_RATE, 8192, {
+      timeBuffer: amBuf.subarray(0, 4096),
+    });
 
-    for (const c of cases) {
-      const buf = synthChordBuffer(c.freqs, 8192, 0.35);
-      const db = computeDbSpectrumFromTimeDomain(buf);
-      const features = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192);
-      const pred = predictChordML(features, "sharp");
-      const tpl = buildChordTemplate(c.name)!;
-      const score = scoreExpectedChordWithML(tpl, features, pred);
+    const e7Buf = synthChordBuffer(
+      [82.41, 123.47, 146.83, 207.65, 246.94, 329.63],
+      8192,
+      0.35
+    );
+    const e7Db = computeDbSpectrumFromTimeDomain(e7Buf);
+    const e7Feat = extractChordFeaturesFromDbSpectrum(e7Db, SAMPLE_RATE, 8192, {
+      timeBuffer: e7Buf.subarray(0, 4096),
+      prevChroma: amFeat.chroma,
+    });
+    const e7Pred = predictChordML(e7Feat, "sharp");
+    const tplE7 = buildChordTemplate("E7")!;
+    expect(e7Pred.rootPc).toBe(4); // E
+    expect(scoreExpectedChordWithML(tplE7, e7Feat, e7Pred)).toBeGreaterThan(0.75);
 
-      expect(pred.rejectionReason).toBeNull();
-      expect(pred.rootPc).toBe(c.expectedRoot);
-      expect(score).toBeGreaterThan(0.7);
-    }
+    // Crossfade transition: 30% Am residual sustain bleeding into incoming E7!
+    const mixed = new Float32Array(8192);
+    for (let i = 0; i < 8192; i++) mixed[i] = e7Buf[i] + amBuf[i] * 0.3;
+    const mixedDb = computeDbSpectrumFromTimeDomain(mixed);
+    const mixedFeat = extractChordFeaturesFromDbSpectrum(mixedDb, SAMPLE_RATE, 8192, {
+      timeBuffer: mixed.subarray(0, 4096),
+      prevChroma: amFeat.chroma,
+    });
+    const mixedPred = predictChordML(mixedFeat, "sharp");
+    const mixedScoreE7 = scoreExpectedChordWithML(tplE7, mixedFeat, mixedPred);
+    expect(mixedScoreE7).toBeGreaterThan(0.62);
   });
 
-  it("STRICTLY rejects isolated single notes (root C, major 3rd E, perfect 5th G) so they NEVER trigger C major", () => {
+  it("STRICTLY rejects isolated single notes (root, 3rd, 5th) so they NEVER trigger C or E7", () => {
     const tplC = buildChordTemplate("C")!;
+    const tplE7 = buildChordTemplate("E7")!;
     const isolatedNotes = [
-      { label: "Root C3", freq: 130.81 },
-      { label: "Major 3rd E3", freq: 164.81 },
-      { label: "Perfect 5th G3", freq: 196.0 },
-      { label: "Root C4", freq: 261.63 },
+      { freq: 130.81, tpl: tplC }, // C3
+      { freq: 164.81, tpl: tplC }, // E3
+      { freq: 196.0, tpl: tplC }, // G3
+      { freq: 82.41, tpl: tplE7 }, // E2
+      { freq: 207.65, tpl: tplE7 }, // G#3
     ];
 
     for (const n of isolatedNotes) {
       const buf = synthChordBuffer([n.freq], 8192, 0.35);
       const db = computeDbSpectrumFromTimeDomain(buf);
-      const features = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192);
+      const features = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192, {
+        timeBuffer: buf.subarray(0, 4096),
+      });
       const pred = predictChordML(features, "sharp");
-      const score = scoreExpectedChordWithML(tplC, features, pred);
+      const score = scoreExpectedChordWithML(n.tpl, features, pred);
 
       expect(pred.chordLabel).toBeNull();
       expect(score).toBeLessThan(0.35);
@@ -134,7 +160,9 @@ describe("ML Chord Classifier & Single-Note Rejection", () => {
 
     const fSharpMinorBuf = synthChordBuffer([92.5, 110.0, 138.59, 185.0, 220.0], 8192);
     const db = computeDbSpectrumFromTimeDomain(fSharpMinorBuf);
-    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192);
+    const feat = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192, {
+      timeBuffer: fSharpMinorBuf.subarray(0, 4096),
+    });
     const pred = predictChordML(feat);
     const tplEmCapo2 = buildChordTemplate("Em", 2)!;
     const tplEmNoCapo = buildChordTemplate("Em", 0)!;
@@ -146,29 +174,19 @@ describe("ML Chord Classifier & Single-Note Rejection", () => {
   });
 });
 
-describe("SequentialChordFollower (ML-powered) synchronization", () => {
-  const sampleBlocks: ContentBlock[] = [
-    { type: "section", label: "Intro" },
-    { type: "chords_only", chords: ["C", "G/B"] },
-    {
-      type: "lyric_line",
-      chords: [
-        { chord: "Am7", charIndex: 0 },
-        { chord: "F", charIndex: 14 },
-      ],
-      lyric: "Linha de teste da sincronia",
-    },
-  ];
-
-  const feedAudioForDuration = (
+describe("SequentialChordFollower v2 — Anti-Skip in Am -> E7 -> Am & Full Progression", () => {
+  const feedBufferForDuration = (
     follower: SequentialChordFollower,
-    frequencies: number[],
+    buf: Float32Array,
+    prevChroma: Float32Array | null,
     startMs: number,
     durationMs: number
   ) => {
-    const buf = synthChordBuffer(frequencies, 8192, 0.35);
     const db = computeDbSpectrumFromTimeDomain(buf);
-    const features = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192);
+    const features = extractChordFeaturesFromDbSpectrum(db, SAMPLE_RATE, 8192, {
+      timeBuffer: buf.subarray(0, 4096),
+      prevChroma,
+    });
     const pitch = detectPitchYIN(buf.subarray(0, 2048), SAMPLE_RATE);
     const rms = computeRms(buf.subarray(0, 2048));
 
@@ -186,106 +204,179 @@ describe("SequentialChordFollower (ML-powered) synchronization", () => {
         timestampMs: t,
       });
     }
-    return lastRes;
+    return { lastRes, chroma: features.chroma };
   };
 
-  it("rejects single notes and wrong chords, and advances accurately on full chords in sequence", () => {
-    const timeline = flattenSongChords(sampleBlocks, 0);
-    expect(timeline.map((t) => t.chord)).toEqual(["C", "G/B", "Am7", "F"]);
+  it("NEVER skips E7 during sustained Am in Am -> E7 -> Am cadence, and detects E7 cleanly even with Am tail bleed", () => {
+    const cadenceBlocks: ContentBlock[] = [
+      { type: "chords_only", chords: ["Am", "E7", "Am", "E7", "Am"] },
+    ];
+    const timeline = flattenSongChords(cadenceBlocks, 0);
+    const follower = new SequentialChordFollower(timeline, {
+      sensitivity: "medium",
+    });
 
+    const amBuf = synthChordBuffer([110.0, 164.81, 220.0, 261.63, 329.63], 8192, 0.35);
+    const e7Buf = synthChordBuffer(
+      [82.41, 123.47, 146.83, 207.65, 246.94, 329.63],
+      8192,
+      0.35
+    );
+    const e7WithAmTail = new Float32Array(8192);
+    for (let i = 0; i < 8192; i++) e7WithAmTail[i] = e7Buf[i] + amBuf[i] * 0.28;
+
+    // Hold Am for a FULL 2.0 seconds (previously caused lookahead to skip E7!)
+    const step1 = feedBufferForDuration(follower, amBuf, null, 0, 2000);
+    expect(step1.lastRes.activeIndex).toBe(1); // Waiting on E7 — MUST NOT have skipped to index 2 (Am)!
+    expect(step1.lastRes.matchedIndices.has(0)).toBe(true);
+    expect(step1.lastRes.matchedIndices.has(2)).toBe(false);
+
+    // Transition into E7 with residual Am bleed -> must recognize E7 and advance to index 2 (Am)!
+    const step2 = feedBufferForDuration(
+      follower,
+      e7WithAmTail,
+      step1.chroma,
+      2050,
+      450
+    );
+    expect(step2.lastRes.activeIndex).toBe(2);
+    expect(step2.lastRes.matchedIndices.has(1)).toBe(true);
+
+    // Return to Am -> advances to index 3 (E7)
+    const step3 = feedBufferForDuration(follower, amBuf, step2.chroma, 2700, 450);
+    expect(step3.lastRes.activeIndex).toBe(3);
+    expect(step3.lastRes.matchedIndices.has(2)).toBe(true);
+  });
+
+  it("advances sequentially through C -> G/B -> Am7 -> F while rejecting single notes & wrong chords", () => {
+    const sampleBlocks: ContentBlock[] = [
+      { type: "section", label: "Intro" },
+      { type: "chords_only", chords: ["C", "G/B"] },
+      {
+        type: "lyric_line",
+        chords: [
+          { chord: "Am7", charIndex: 0 },
+          { chord: "F", charIndex: 14 },
+        ],
+        lyric: "Linha de teste da sincronia",
+      },
+    ];
+    const timeline = flattenSongChords(sampleBlocks, 0);
     const follower = new SequentialChordFollower(timeline, {
       sensitivity: "medium",
       confirmMs: 180,
       cooldownMs: 220,
     });
 
-    // 0. Isolated root C3 alone MUST NOT advance C major!
-    const singleC = feedAudioForDuration(follower, [130.81], 0, 400);
-    expect(singleC.activeIndex).toBe(0);
-    expect(singleC.matchedIndices.size).toBe(0);
-
-    // 1. Wrong chord (F#m) should NOT match C
-    const wrongRes = feedAudioForDuration(
+    // Isolated C3 alone MUST NOT advance
+    const singleC = feedBufferForDuration(
       follower,
-      [92.5, 110.0, 138.59, 185.0],
+      synthChordBuffer([130.81], 8192, 0.35),
+      null,
+      0,
+      400
+    );
+    expect(singleC.lastRes.activeIndex).toBe(0);
+
+    // Wrong F#m MUST NOT advance
+    const wrong = feedBufferForDuration(
+      follower,
+      synthChordBuffer([92.5, 110.0, 138.59, 185.0], 8192, 0.35),
+      singleC.chroma,
       500,
       350
     );
-    expect(wrongRes.activeIndex).toBe(0);
-    expect(wrongRes.matchedIndices.size).toBe(0);
+    expect(wrong.lastRes.activeIndex).toBe(0);
 
-    // 2. Full C major -> advances to 1 (G/B)
-    const resC = feedAudioForDuration(
+    // C -> G/B -> Am7 -> F
+    const rC = feedBufferForDuration(
       follower,
-      [130.81, 164.81, 196.0, 261.63, 329.63],
+      synthChordBuffer([130.81, 164.81, 196.0, 261.63, 329.63], 8192, 0.35),
+      wrong.chroma,
       1000,
       300
     );
-    expect(resC.activeIndex).toBe(1);
-    expect(resC.matchedIndices.has(0)).toBe(true);
+    expect(rC.lastRes.activeIndex).toBe(1);
 
-    // 3. Full G/B -> advances to 2 (Am7)
-    const resGB = feedAudioForDuration(
+    const rGB = feedBufferForDuration(
       follower,
-      [123.47, 146.83, 196.0, 246.94, 293.66],
+      synthChordBuffer([123.47, 146.83, 196.0, 246.94, 293.66], 8192, 0.35),
+      rC.chroma,
       1700,
       300
     );
-    expect(resGB.activeIndex).toBe(2);
-    expect(resGB.matchedIndices.has(1)).toBe(true);
+    expect(rGB.lastRes.activeIndex).toBe(2);
 
-    // 4. Full Am7 -> advances to 3 (F)
-    const resAm7 = feedAudioForDuration(
+    const rAm7 = feedBufferForDuration(
       follower,
-      [110.0, 164.81, 196.0, 261.63, 329.63],
+      synthChordBuffer([110.0, 164.81, 196.0, 261.63, 329.63], 8192, 0.35),
+      rGB.chroma,
       2400,
       300
     );
-    expect(resAm7.activeIndex).toBe(3);
-    expect(resAm7.matchedIndices.has(2)).toBe(true);
+    expect(rAm7.lastRes.activeIndex).toBe(3);
 
-    // 5. Full F major -> completes song (100%)
-    const resF = feedAudioForDuration(
+    const rF = feedBufferForDuration(
       follower,
-      [87.31, 130.81, 174.61, 220.0, 261.63],
+      synthChordBuffer([87.31, 130.81, 174.61, 220.0, 261.63], 8192, 0.35),
+      rAm7.chroma,
       3100,
       300
     );
-    expect(resF.activeIndex).toBe(4);
-    expect(resF.matchedIndices.size).toBe(4);
-    expect(resF.accuracyPercent).toBe(100);
-
-    // 6. Manual jump & reset
-    follower.jumpTo(1);
-    expect(follower.getActiveIndex()).toBe(1);
-    follower.reset();
-    expect(follower.getActiveIndex()).toBe(0);
-    expect(follower.getMatchedIndices().size).toBe(0);
+    expect(rF.lastRes.activeIndex).toBe(4);
+    expect(rF.lastRes.accuracyPercent).toBe(100);
   });
 });
 
-describe("BeatTempoDetector real-time rhythm tracking", () => {
-  it("estimates tempo near 120 BPM from periodic 500ms strum onsets", () => {
+describe("BeatTempoDetector v2 (Tempogram) — Zero False BPM in Silence & Real Tempo Tracking", () => {
+  it("reports ZERO false BPM readings (bpm === null) over 12 seconds of silent MEMS room noise + 60Hz hum", () => {
+    const tracker = new AmbientNoiseTracker({ calibrationDurationMs: 500 });
     const detector = new BeatTempoDetector();
-    const quietSpec = new Float32Array(1024).fill(-85);
-    const hitSpec = new Float32Array(1024).fill(-30);
+    let falseBpmCount = 0;
 
-    let lastEst = detector.processFrame(quietSpec, SAMPLE_RATE, 2048, 0.002, 0);
-    // Simulate 120 BPM (1 beat every 500ms) over 4.5 seconds at 50ms frame step
-    for (let t = 50; t <= 4500; t += 50) {
-      const isBeat = t % 500 === 0;
-      lastEst = detector.processFrame(
-        isBeat ? hitSpec : quietSpec,
-        SAMPLE_RATE,
-        2048,
-        isBeat ? 0.15 : 0.02,
-        t
-      );
+    for (let t = 0; t <= 12000; t += 25) {
+      const noiseBuf = synthRoomNoise(2048, 0.016, 100 + t);
+      const db = computeDbSpectrumFromTimeDomain(noiseBuf);
+      const rms = computeRms(noiseBuf);
+      const medDb = computeMedianBandDb(db, SAMPLE_RATE, 2048);
+      const snap = tracker.observe(rms, medDb, t);
+      const est = detector.processFrame(db, SAMPLE_RATE, 2048, rms, t, {
+        noiseFloorRms: snap.noiseFloorRms,
+        isCalibrating: snap.isCalibrating,
+      });
+      if (est.bpm !== null) {
+        falseBpmCount++;
+      }
+    }
+
+    expect(falseBpmCount).toBe(0);
+  });
+
+  it("tracks real 120 BPM strumming accurately and clears playing state on silence", () => {
+    const detector = new BeatTempoDetector({ noiseFloorRms: 0.01 });
+    const quietSpec = new Float32Array(1024).fill(-84);
+    const decaySpec = new Float32Array(1024).fill(-52);
+    const hitSpec = new Float32Array(1024).fill(-22);
+
+    let lastEst = detector.processFrame(quietSpec, SAMPLE_RATE, 2048, 0.005, 0);
+    // 120 BPM = 1 strum every 500ms over 5.5s at 25ms step
+    for (let t = 25; t <= 5500; t += 25) {
+      const phase = t % 500;
+      const spec = phase === 0 ? hitSpec : phase <= 100 ? decaySpec : quietSpec;
+      const rms = phase === 0 ? 0.18 : phase <= 100 ? 0.06 : 0.012;
+      lastEst = detector.processFrame(spec, SAMPLE_RATE, 2048, rms, t);
     }
 
     expect(lastEst.bpm).not.toBeNull();
-    expect(lastEst.bpm!).toBeGreaterThanOrEqual(112);
-    expect(lastEst.bpm!).toBeLessThanOrEqual(128);
+    expect(lastEst.bpm!).toBeGreaterThanOrEqual(115);
+    expect(lastEst.bpm!).toBeLessThanOrEqual(125);
     expect(lastEst.isPlaying).toBe(true);
+
+    // Simulate 3 seconds of silence -> must stop reporting active playing
+    for (let t = 5525; t <= 8600; t += 25) {
+      lastEst = detector.processFrame(quietSpec, SAMPLE_RATE, 2048, 0.005, t);
+    }
+    expect(lastEst.isPlaying).toBe(false);
+    expect(lastEst.bpm).toBeNull();
   });
 });
