@@ -12,6 +12,13 @@ export interface ChordSheetAudioSyncProps {
   onSelectChord?: (seqIndex: number) => void;
 }
 
+export interface ChordSheetSessionSyncProps {
+  enabled: boolean;
+  activeChordIndex: number | null;
+  canSelect: boolean;
+  onSelectChord?: (seqIndex: number) => void;
+}
+
 interface ChordSheetRendererProps {
   blocks: ContentBlock[];
   semitones?: number;
@@ -20,6 +27,7 @@ interface ChordSheetRendererProps {
   wrapToFit?: boolean;
   className?: string;
   audioSync?: ChordSheetAudioSyncProps;
+  sessionSync?: ChordSheetSessionSyncProps;
 }
 
 export function ChordSheetRenderer({
@@ -30,6 +38,7 @@ export function ChordSheetRenderer({
   wrapToFit = true,
   className = "",
   audioSync,
+  sessionSync,
 }: ChordSheetRendererProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const probeRef = useRef<HTMLSpanElement | null>(null);
@@ -130,31 +139,53 @@ export function ChordSheetRenderer({
     );
   }
 
-  const syncEnabled = Boolean(audioSync?.enabled);
+  const audioSyncEnabled = Boolean(audioSync?.enabled);
+  const sessionSyncEnabled = Boolean(sessionSync?.enabled);
+  const syncEnabled = audioSyncEnabled || sessionSyncEnabled;
+
+  const handleChordClick = (seqIdx: number) => {
+    if (audioSyncEnabled) {
+      audioSync?.onSelectChord?.(seqIdx);
+    } else if (sessionSyncEnabled && sessionSync?.canSelect) {
+      sessionSync.onSelectChord?.(seqIdx);
+    }
+  };
+
+  const isChordClickable = (seqIdx: number | undefined) => {
+    if (seqIdx === undefined) return false;
+    if (audioSyncEnabled) return true;
+    return Boolean(sessionSyncEnabled && sessionSync?.canSelect);
+  };
 
   const getChordStateClasses = (seqIdx: number | undefined, isPill: boolean) => {
     if (!syncEnabled || seqIdx === undefined) {
       return isPill ? "rounded bg-orange-500/10 px-1.5 py-0.5" : "";
     }
 
-    const isMatched = audioSync!.matchedIndices.has(seqIdx);
-    const isActive = audioSync!.activeChordIndex === seqIdx;
+    if (audioSyncEnabled) {
+      const isMatched = audioSync!.matchedIndices.has(seqIdx);
+      const isActive = audioSync!.activeChordIndex === seqIdx;
 
-    if (isMatched) {
-      return isPill
-        ? "rounded bg-emerald-500/25 px-1.5 py-0.5 text-emerald-700 ring-1 ring-emerald-500/60 transition-all dark:text-emerald-300"
-        : "-mx-0.5 rounded bg-emerald-500/25 px-0.5 text-emerald-700 ring-1 ring-emerald-500/60 transition-all dark:text-emerald-300";
-    }
+      if (isMatched) {
+        return isPill
+          ? "rounded bg-emerald-500/25 px-1.5 py-0.5 text-emerald-700 ring-1 ring-emerald-500/60 transition-all dark:text-emerald-300"
+          : "-mx-0.5 rounded bg-emerald-500/25 px-0.5 text-emerald-700 ring-1 ring-emerald-500/60 transition-all dark:text-emerald-300";
+      }
 
-    if (isActive) {
+      if (isActive) {
+        return isPill
+          ? "rounded bg-orange-500/25 px-1.5 py-0.5 text-orange-700 ring-2 ring-orange-500 transition-all dark:text-orange-200"
+          : "-mx-0.5 rounded bg-orange-500/25 px-0.5 text-orange-700 ring-2 ring-orange-500 transition-all dark:text-orange-200";
+      }
+    } else if (sessionSyncEnabled && sessionSync?.activeChordIndex === seqIdx) {
       return isPill
-        ? "rounded bg-orange-500/25 px-1.5 py-0.5 text-orange-700 ring-2 ring-orange-500 transition-all dark:text-orange-200"
-        : "-mx-0.5 rounded bg-orange-500/25 px-0.5 text-orange-700 ring-2 ring-orange-500 transition-all dark:text-orange-200";
+        ? "rounded bg-sky-500/25 px-1.5 py-0.5 text-sky-700 ring-2 ring-sky-500 transition-all dark:text-sky-200"
+        : "-mx-0.5 rounded bg-sky-500/25 px-0.5 text-sky-700 ring-2 ring-sky-500 transition-all dark:text-sky-200";
     }
 
     return isPill
-      ? "rounded bg-orange-500/10 px-1.5 py-0.5 opacity-80 transition-opacity hover:opacity-100"
-      : "opacity-85 transition-opacity hover:opacity-100";
+      ? "rounded bg-orange-500/10 px-1.5 py-0.5 opacity-85 transition-opacity hover:opacity-100"
+      : "opacity-90 transition-opacity hover:opacity-100";
   };
 
   return (
@@ -198,14 +229,14 @@ export function ChordSheetRenderer({
               >
                 {block.chords.map((chord, cIdx) => {
                   const seqIdx = chordSeqMap.get(`${blockIndex}:${cIdx}`);
-                  const clickable = syncEnabled && seqIdx !== undefined;
+                  const clickable = isChordClickable(seqIdx);
                   return (
                     <span
                       key={`${chord}-${cIdx}`}
                       data-chord-seq={seqIdx}
                       onClick={
                         clickable
-                          ? () => audioSync?.onSelectChord?.(seqIdx)
+                          ? () => handleChordClick(seqIdx!)
                           : undefined
                       }
                       title={
@@ -256,7 +287,7 @@ export function ChordSheetRenderer({
                     >
                       {chunk.segments.map((seg, sIdx) => {
                         const seqIdx = seg.seqIdx;
-                        const clickable = syncEnabled && seqIdx !== undefined;
+                        const clickable = isChordClickable(seqIdx);
                         return (
                           <React.Fragment key={sIdx}>
                             {seg.spacesBefore > 0
@@ -266,7 +297,7 @@ export function ChordSheetRenderer({
                               data-chord-seq={seqIdx}
                               onClick={
                                 clickable
-                                  ? () => audioSync?.onSelectChord?.(seqIdx)
+                                  ? () => handleChordClick(seqIdx!)
                                   : undefined
                               }
                               title={

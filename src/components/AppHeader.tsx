@@ -9,8 +9,10 @@ import {
   Sun,
   Moon,
   Database,
+  Radio,
 } from "lucide-react";
 import { useTheme } from "@/components/ThemeProvider";
+import { useLiveSession } from "@/components/session/LiveSessionProvider";
 
 interface AppHeaderProps {
   storageMode?: "supabase" | "local";
@@ -19,6 +21,7 @@ interface AppHeaderProps {
 export function AppHeader({ storageMode }: AppHeaderProps) {
   const pathname = usePathname();
   const { theme, toggleTheme } = useTheme();
+  const { session, participants, openSessionModal } = useLiveSession();
 
   const navItems = [
     { href: "/", label: "Catálogo", icon: Guitar },
@@ -74,6 +77,32 @@ export function AppHeader({ storageMode }: AppHeaderProps) {
                 Modo Local
               </span>
             )}
+            <button
+              type="button"
+              onClick={openSessionModal}
+              aria-label={
+                session
+                  ? `Sessão ativa com ${participants.length || 1} músico(s)`
+                  : "Iniciar ou entrar em sessão ao vivo"
+              }
+              className={`flex h-10 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition active:scale-95 ${
+                session
+                  ? "border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:border-orange-500/50 hover:text-orange-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:text-orange-400"
+              }`}
+            >
+              <Radio
+                className={`h-4 w-4 ${session ? "animate-pulse text-emerald-500" : ""}`}
+              />
+              <span className="hidden sm:inline">
+                {session ? `Ao Vivo (${participants.length || 1})` : "Sessão"}
+              </span>
+              {session && (
+                <span className="font-mono text-[11px] sm:hidden">
+                  {participants.length || 1}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               onClick={toggleTheme}

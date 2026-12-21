@@ -2,6 +2,10 @@ import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/ThemeProvider";
+import { LiveSessionProvider } from "@/components/session/LiveSessionProvider";
+import { SessionModal } from "@/components/session/SessionModal";
+import { SessionQueueDrawer } from "@/components/session/SessionQueueDrawer";
+import { SessionSuggestionToast } from "@/components/session/SessionSuggestionToast";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -67,7 +71,14 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body className="min-h-dvh bg-stone-50 font-sans text-zinc-950 antialiased selection:bg-orange-500/30 dark:bg-zinc-950 dark:text-zinc-100">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ThemeProvider>
+          <LiveSessionProvider>
+            {children}
+            <SessionModal />
+            <SessionQueueDrawer />
+            <SessionSuggestionToast />
+          </LiveSessionProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

@@ -14,8 +14,10 @@ import {
   Check,
   Music2,
   ListMusic,
+  Radio,
 } from "lucide-react";
 import type { PlaylistWithSongs, SongSummary } from "@/lib/types";
+import { useLiveSession } from "@/components/session/LiveSessionProvider";
 import {
   formatSemitoneDelta,
   inferAccidentalPreference,
@@ -48,6 +50,12 @@ export function PlaylistDetailClient({
   const [showPicker, setShowPicker] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerResults, setPickerResults] = useState<SongSummary[] | null>(null);
+  const {
+    session: liveSession,
+    importPlaylistToQueue,
+    suggestSong,
+    openQueueDrawer,
+  } = useLiveSession();
 
   useEffect(() => {
     const sync = () => {
@@ -242,6 +250,22 @@ export function PlaylistDetailClient({
         </button>
       </div>
 
+      {liveSession && items.length > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            if (playlist) {
+              importPlaylistToQueue(playlist);
+              openQueueDrawer();
+            }
+          }}
+          className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/12 px-4 text-xs font-bold text-emerald-800 transition hover:bg-emerald-500/20 active:scale-[0.99] dark:text-emerald-300"
+        >
+          <Radio className="h-4 w-4 text-emerald-500" />
+          Enviar sequência inteira para a Sessão ao Vivo
+        </button>
+      )}
+
       {/* Ordered Queue */}
       <div className="space-y-3">
         {items.length === 0 ? (
@@ -285,14 +309,27 @@ export function PlaylistDetailClient({
                     </div>
                   </Link>
 
-                  <button
-                    type="button"
-                    onClick={() => handleRemove(item.song_id)}
-                    aria-label={`Remover ${item.song.title}`}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-zinc-400 hover:bg-red-500/10 hover:text-red-500"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {liveSession && (
+                      <button
+                        type="button"
+                        onClick={() => suggestSong(item.song)}
+                        title="Sugerir na sessão ao vivo"
+                        aria-label={`Sugerir ${item.song.title} na sessão`}
+                        className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-600 hover:text-white active:scale-95 dark:text-emerald-300"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRemove(item.song_id)}
+                      aria-label={`Remover ${item.song.title}`}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-zinc-400 hover:bg-red-500/10 hover:text-red-500"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Touch-friendly reorder + per-song transpose controls */}

@@ -26,6 +26,7 @@ import type {
 } from "@/lib/types";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
 import { AudioCalibrationModal } from "@/components/AudioCalibrationModal";
+import { useLiveSession } from "@/components/session/LiveSessionProvider";
 import {
   getAudioCalibration,
   getGlobalViewerPrefs,
@@ -72,6 +73,7 @@ export function CatalogClient({
         : "flat";
 
   const [query, setQuery] = useState("");
+  const { session: liveSession, suggestSong } = useLiveSession();
   const [activeTab, setActiveTab] = useState<"songs" | "playlists">("songs");
   const [viewMode, setViewMode] = useState<ViewMode>(initialMode);
 
@@ -437,16 +439,32 @@ export function CatalogClient({
           </div>
         </Link>
 
-        <button
-          type="button"
-          onClick={() => setSelectedSongForPlaylist(song)}
-          title="Adicionar a um repertório"
-          aria-label={`Adicionar ${song.title} a um repertório`}
-          className="flex min-h-[44px] shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-stone-50 px-3 text-xs font-bold text-zinc-700 transition hover:border-orange-500/50 hover:text-orange-600 active:scale-95 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:text-orange-400"
-        >
-          <Plus className="h-4 w-4" />
-          <span className="hidden sm:inline">Repertório</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {liveSession && (
+            <button
+              type="button"
+              onClick={() => {
+                suggestSong(song);
+                showToast(`"${song.title}" sugerida na sessão!`);
+              }}
+              title="Sugerir na sessão ao vivo"
+              aria-label={`Sugerir ${song.title} na sessão`}
+              className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 transition hover:bg-emerald-600 hover:text-white active:scale-95 dark:text-emerald-300"
+            >
+              <Plus className="h-5 w-5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setSelectedSongForPlaylist(song)}
+            title="Adicionar a um repertório"
+            aria-label={`Adicionar ${song.title} a um repertório`}
+            className="flex min-h-[44px] shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-stone-50 px-3 text-xs font-bold text-zinc-700 transition hover:border-orange-500/50 hover:text-orange-600 active:scale-95 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:text-orange-400"
+          >
+            <Plus className="h-4 w-4" />
+            <span className="hidden sm:inline">Repertório</span>
+          </button>
+        </div>
       </div>
     );
   };

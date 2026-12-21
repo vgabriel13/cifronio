@@ -62,7 +62,7 @@ export interface PaginatedSongsResult {
   hasMore: boolean;
 }
 
-export type SongNavMode = "playlist" | "artist" | "genre";
+export type SongNavMode = "session" | "playlist" | "artist" | "genre";
 
 export interface SongNavNeighborItem {
   slug: string;

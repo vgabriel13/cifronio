@@ -32,6 +32,7 @@ import {
   Music2,
   SlidersHorizontal,
   Activity,
+  Radio,
 } from "lucide-react";
 import type {
   AccidentalPreference,
@@ -39,9 +40,13 @@ import type {
   Song,
   SongNavMode,
   SongNavQueue,
+  SongSummary,
 } from "@/lib/types";
 import { ChordSheetRenderer } from "@/components/ChordSheetRenderer";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
+import { SessionStatusBar } from "@/components/session/SessionStatusBar";
+import { useLiveSession } from "@/components/session/LiveSessionProvider";
+import { buildSessionNavQueue } from "@/lib/session/sessionReducer";
 import { useTheme } from "@/components/ThemeProvider";
 import { useChordAudioSync } from "@/hooks/useChordAudioSync";
 import { useDynamicBeatScroll } from "@/hooks/useDynamicBeatScroll";
@@ -147,6 +152,30 @@ export function CifraViewerClient({
   const router = useRouter();
   const { theme, toggleTheme } = useTheme();
   const viewport = useViewportProfile();
+  const live = useLiveSession();
+
+  const songSummary = useMemo<SongSummary>(
+    () => ({
+      id: song.id,
+      slug: song.slug,
+      title: song.title,
+      artist: song.artist,
+      genre: song.genre,
+      original_key: song.original_key,
+      capo: song.capo,
+      created_at: song.created_at,
+    }),
+    [
+      song.id,
+      song.slug,
+      song.title,
+      song.artist,
+      song.genre,
+      song.original_key,
+      song.capo,
+      song.created_at,
+    ]
+  );
 
   // Resolve local device playlist context if opened from a local repertório
   const [resolvedPlaylistCtx, setResolvedPlaylistCtx] =
@@ -257,6 +286,10 @@ export function CifraViewerClient({
   // Playlist sheet & save feedback
   const [showAddSheet, setShowAddSheet] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [manualSessionChordIdx, setManualSessionChordIdx] = useState<number | null>(null);
+  const isApplyingRemoteScrollRef = useRef(false);
+  const lastAppliedChordRef = useRef<number | null>(null);
+  const lastBroadcastChordRef = useRef<number | null>(null);
 
   // Live microphone ML chord recognition & beat detector
   const audioSync = useChordAudioSync({
@@ -278,13 +311,184 @@ export function CifraViewerClient({
 
   // Reset playback state when navigating between songs in a queue
   useEffect(() => {
-    setActiveNavMode(playlistIdParam ? "playlist" : initialNavMode);
+    setActiveNavMode(
+      live.session
+        ? "session"
+        : playlistIdParam
+          ? "playlist"
+          : initialNavMode
+    );
     setSuggestionFilter("all");
     setShowSpeedPicker(false);
+    setManualSessionChordIdx(null);
+    lastAppliedChordRef.current = null;
+    lastBroadcastChordRef.current = null;
     dynamicScroll.stopScrolling();
     audioSync.stopListening();
     window.scrollTo({ top: 0, behavior: "instant" });
   }, [song.id, playlistIdParam, initialNavMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- LIVE SESSION: Maestro song broadcast ---
+  useEffect(() => {
+    if (!live.session || live.role !== "host") return;
+    if (live.session.currentSongSlug !== song.slug) {
+      live.changeSong(songSummary, {
+        semitones,
+        accidentalPref,
+      });
+    }
+  }, [live.session?.code, live.role, song.slug]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- LIVE SESSION: Follower auto-follow song change ---
+  useEffect(() => {
+    if (!live.session || live.role !== "follower" || !live.isSynced) return;
+    const targetSlug = live.session.currentSongSlug;
+    if (targetSlug && targetSlug !== song.slug) {
+      router.push(`/cifra/${targetSlug}`);
+    }
+  }, [live.session?.currentSongSlug, live.role, live.isSynced, song.slug, router]);
+
+  // --- LIVE SESSION: Global key sync (ALL participants follow & can change) ---
+  useEffect(() => {
+    if (!live.session) return;
+    if (
+      live.session.currentSongSlug &&
+      live.session.currentSongSlug !== song.slug
+    ) {
+      return;
+    }
+    if (live.session.currentSemitones !== semitones) {
+      setSemitones(live.session.currentSemitones);
+    }
+    if (live.session.currentAccidentalPref !== accidentalPref) {
+      setAccidentalPref(live.session.currentAccidentalPref);
+    }
+  }, [
+    live.session?.currentSemitones,
+    live.session?.currentAccidentalPref,
+    live.session?.currentSongSlug,
+    song.slug,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- LIVE SESSION: Maestro broadcasts chord position (audio sync or manual click) ---
+  useEffect(() => {
+    if (!live.session || live.role !== "host") return;
+    const activeIdx = audioSync.isListening
+      ? audioSync.activeChordIndex
+      : manualSessionChordIdx;
+    if (activeIdx === null || activeIdx === lastBroadcastChordRef.current) return;
+    lastBroadcastChordRef.current = activeIdx;
+    live.broadcastPlayback({
+      mode: "chord",
+      activeChordIndex: activeIdx,
+      liveBpm: audioSync.detectedBpm ?? dynamicScroll.liveBpm,
+      isScrolling: dynamicScroll.isScrolling,
+      scrollSpeed,
+      immediate: true,
+    });
+  }, [
+    live.session?.code,
+    live.role,
+    audioSync.isListening,
+    audioSync.activeChordIndex,
+    manualSessionChordIdx,
+    audioSync.detectedBpm,
+    dynamicScroll.liveBpm,
+    dynamicScroll.isScrolling,
+    scrollSpeed,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- LIVE SESSION: Maestro broadcasts scroll ratio (throttled in provider) ---
+  useEffect(() => {
+    if (!live.session || live.role !== "host") return;
+    const emitScroll = () => {
+      const maxScroll = Math.max(
+        1,
+        document.documentElement.scrollHeight - window.innerHeight
+      );
+      const ratio = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+      live.broadcastPlayback({
+        mode: "scroll",
+        scrollRatio: ratio,
+        isScrolling: dynamicScroll.isScrolling,
+        scrollSpeed,
+        liveBpm: dynamicScroll.liveBpm,
+      });
+    };
+    window.addEventListener("scroll", emitScroll, { passive: true });
+    return () => window.removeEventListener("scroll", emitScroll);
+  }, [
+    live.session?.code,
+    live.role,
+    dynamicScroll.isScrolling,
+    scrollSpeed,
+    dynamicScroll.liveBpm,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- LIVE SESSION: Follower receives chord/scroll sync ---
+  useEffect(() => {
+    if (!live.session || live.role !== "follower" || !live.isSynced) return;
+    if (
+      live.session.currentSongSlug &&
+      live.session.currentSongSlug !== song.slug
+    ) {
+      return;
+    }
+
+    const pb = live.session.playback;
+    if (pb.mode === "chord" && pb.activeChordIndex !== null) {
+      if (pb.activeChordIndex !== lastAppliedChordRef.current) {
+        lastAppliedChordRef.current = pb.activeChordIndex;
+        const el = document.querySelector(
+          `[data-chord-seq="${pb.activeChordIndex}"]`
+        );
+        if (el) {
+          isApplyingRemoteScrollRef.current = true;
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          setTimeout(() => {
+            isApplyingRemoteScrollRef.current = false;
+          }, 500);
+        }
+      }
+      return;
+    }
+
+    if (pb.mode === "scroll") {
+      const maxScroll = Math.max(
+        0,
+        document.documentElement.scrollHeight - window.innerHeight
+      );
+      const targetY = pb.scrollRatio * maxScroll;
+      if (Math.abs(window.scrollY - targetY) > 12) {
+        isApplyingRemoteScrollRef.current = true;
+        window.scrollTo({ top: targetY, behavior: "smooth" });
+        setTimeout(() => {
+          isApplyingRemoteScrollRef.current = false;
+        }, 350);
+      }
+    }
+  }, [
+    live.session?.playback.updatedAt,
+    live.role,
+    live.isSynced,
+    live.syncTick,
+    song.slug,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- LIVE SESSION: Manual scroll breaks follower sync gracefully ---
+  useEffect(() => {
+    if (!live.session || live.role !== "follower" || !live.isSynced) return;
+    const onManualIntent = () => {
+      if (isApplyingRemoteScrollRef.current) return;
+      live.setIsSynced(false);
+    };
+    window.addEventListener("wheel", onManualIntent, { passive: true });
+    window.addEventListener("touchmove", onManualIntent, { passive: true });
+    return () => {
+      window.removeEventListener("wheel", onManualIntent);
+      window.removeEventListener("touchmove", onManualIntent);
+    };
+  }, [live.session?.code, live.role, live.isSynced]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Pause auto-scroll if audio sync auto-follow is turned on
   useEffect(() => {
@@ -321,12 +525,27 @@ export function CifraViewerClient({
   const currentKey = transposeKey(song.original_key, semitones, accidentalPref);
 
   const stepTranspose = (delta: number) => {
-    setSemitones((prev) => {
-      let next = prev + delta;
-      if (next > 11) next = -11;
-      if (next < -11) next = 11;
-      return next;
-    });
+    let next = semitones + delta;
+    if (next > 11) next = -11;
+    if (next < -11) next = 11;
+    setSemitones(next);
+    if (live.session) {
+      live.changeKey(next, accidentalPref, song.slug);
+    }
+  };
+
+  const resetTranspose = () => {
+    setSemitones(0);
+    if (live.session) {
+      live.changeKey(0, accidentalPref, song.slug);
+    }
+  };
+
+  const updateAccidentalPref = (pref: AccidentalPreference) => {
+    setAccidentalPref(pref);
+    if (live.session) {
+      live.changeKey(semitones, pref, song.slug);
+    }
   };
 
   const handleSaveTransposeToPlaylist = () => {
@@ -342,11 +561,15 @@ export function CifraViewerClient({
     setTimeout(() => setSavedToast(false), 2000);
   };
 
-  // Merge server navQueues with local playlist queue if present
+  // Merge server navQueues with local playlist queue & live session queue
   const navQueues = useMemo(() => {
     const merged: Partial<Record<SongNavMode, SongNavQueue>> = {
       ...serverNavQueues,
     };
+    const sessionQueue = buildSessionNavQueue(live.session, song.slug);
+    if (sessionQueue) {
+      merged.session = sessionQueue;
+    }
     if (resolvedPlaylistCtx) {
       merged.playlist = buildPlaylistNavQueue(
         resolvedPlaylistCtx.playlist,
@@ -354,10 +577,11 @@ export function CifraViewerClient({
       );
     }
     return merged;
-  }, [serverNavQueues, resolvedPlaylistCtx]);
+  }, [serverNavQueues, resolvedPlaylistCtx, live.session, song.slug]);
 
   const availableNavModes = useMemo(() => {
     const modes: SongNavMode[] = [];
+    if (navQueues.session) modes.push("session");
     if (navQueues.playlist) modes.push("playlist");
     if (navQueues.artist) modes.push("artist");
     if (navQueues.genre) modes.push("genre");
@@ -369,6 +593,20 @@ export function CifraViewerClient({
     (availableNavModes.length > 0
       ? navQueues[availableNavModes[0]] ?? null
       : null);
+
+  const handleSessionOrLinkNav = (direction: "prev" | "next") => {
+    if (
+      activeQueue?.mode === "session" &&
+      live.session &&
+      (live.role === "host" || live.isSynced)
+    ) {
+      if (direction === "next") live.playNextInQueue();
+      else live.playPrevInQueue();
+      return;
+    }
+    const target = direction === "next" ? activeQueue?.next : activeQueue?.prev;
+    if (target) router.push(target.href);
+  };
 
   // Keyboard navigation (Left/Right arrows)
   useEffect(() => {
@@ -385,14 +623,14 @@ export function CifraViewerClient({
         return;
       }
       if (e.key === "ArrowLeft" && activeQueue.prev) {
-        router.push(activeQueue.prev.href);
+        handleSessionOrLinkNav("prev");
       } else if (e.key === "ArrowRight" && activeQueue.next) {
-        router.push(activeQueue.next.href);
+        handleSessionOrLinkNav("next");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeQueue, router]);
+  }, [activeQueue, router, live.session, live.role, live.isSynced]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const currentHarmonicField = useMemo(
     () => parseSongHarmonicField(currentKey),
@@ -768,6 +1006,9 @@ export function CifraViewerClient({
           </div>
         )}
 
+        {/* Live session status bar (when connected) */}
+        <SessionStatusBar currentSongSlug={song.slug} currentSongKey={currentKey} />
+
         {/* Playlist context strip when opened from a repertório */}
         {resolvedPlaylistCtx && (
           <div className="border-t border-zinc-200/70 bg-orange-500/8 px-3 py-1 dark:border-zinc-800/70">
@@ -816,7 +1057,65 @@ export function CifraViewerClient({
             matchedIndices: audioSync.matchedIndices,
             onSelectChord: audioSync.jumpToChord,
           }}
+          sessionSync={
+            live.session
+              ? {
+                  enabled: true,
+                  activeChordIndex:
+                    live.role === "host"
+                      ? manualSessionChordIdx
+                      : live.isSynced && live.session.playback.mode === "chord"
+                        ? live.session.playback.activeChordIndex
+                        : null,
+                  canSelect: live.role === "host",
+                  onSelectChord: (seqIdx) => {
+                    setManualSessionChordIdx(seqIdx);
+                    lastBroadcastChordRef.current = seqIdx;
+                    live.broadcastPlayback({
+                      mode: "chord",
+                      activeChordIndex: seqIdx,
+                      liveBpm: dynamicScroll.liveBpm,
+                      isScrolling: dynamicScroll.isScrolling,
+                      scrollSpeed,
+                      immediate: true,
+                    });
+                  },
+                }
+              : undefined
+          }
         />
+
+        {/* Agile End-of-Song Next Card when in Live Session */}
+        {live.session && navQueues.session?.next && (
+          <div className="mt-6 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 shadow-xs dark:bg-emerald-950/35">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="flex items-center gap-1.5 text-[11px] font-bold tracking-wider uppercase text-emerald-700 dark:text-emerald-300">
+                  <Radio className="h-3.5 w-3.5" />
+                  Próxima na sessão ({navQueues.session.currentIndex + 2}/
+                  {navQueues.session.total})
+                </p>
+                <p className="mt-0.5 truncate text-base font-bold">
+                  {navQueues.session.next.title}
+                </p>
+                <p className="truncate text-xs text-zinc-600 dark:text-zinc-300">
+                  {navQueues.session.next.artist} ·{" "}
+                  <span className="font-mono font-bold text-orange-600 dark:text-orange-400">
+                    {navQueues.session.next.original_key}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSessionOrLinkNav("next")}
+                className="flex h-12 shrink-0 items-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-500 active:scale-95"
+              >
+                Tocar próxima
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* End-of-Song Smart Suggestions (Same Harmonic Field / Artist / Genre) */}
         {suggestions.length > 0 && (
@@ -871,16 +1170,18 @@ export function CifraViewerClient({
                     : `/cifra/${item.song.slug}?genre=${encodeURIComponent(item.song.genre)}`;
 
                   return (
-                    <Link
+                    <div
                       key={item.song.id}
-                      href={href}
-                      className="flex min-h-[68px] items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-3 shadow-xs transition hover:border-orange-500/50 active:scale-[0.99] dark:border-zinc-800 dark:bg-zinc-900/70"
+                      className="flex min-h-[68px] items-center justify-between gap-2 rounded-2xl border border-zinc-200 bg-white p-2.5 pl-3 shadow-xs transition hover:border-orange-500/50 dark:border-zinc-800 dark:bg-zinc-900/70"
                     >
-                      <div className="flex min-w-0 items-center gap-3">
+                      <Link
+                        href={href}
+                        className="flex min-w-0 flex-1 items-center gap-3 active:scale-[0.99]"
+                      >
                         <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-500/12 font-mono text-xs font-extrabold text-orange-600 dark:text-orange-400">
                           {item.song.original_key}
                         </span>
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-bold">
                             {item.song.title}
                           </p>
@@ -906,9 +1207,27 @@ export function CifraViewerClient({
                             )}
                           </div>
                         </div>
-                      </div>
-                      <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400" />
-                    </Link>
+                      </Link>
+                      {live.session ? (
+                        <button
+                          type="button"
+                          onClick={() => live.suggestSong(item.song)}
+                          title="Sugerir na sessão ao vivo"
+                          aria-label={`Sugerir ${item.song.title} na sessão`}
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 transition hover:bg-emerald-600 hover:text-white active:scale-95 dark:text-emerald-300"
+                        >
+                          <Plus className="h-4 w-4" />
+                        </button>
+                      ) : (
+                        <Link
+                          href={href}
+                          aria-label={`Abrir ${item.song.title}`}
+                          className="flex h-10 w-8 shrink-0 items-center justify-center text-zinc-400"
+                        >
+                          <ChevronRight className="h-4 w-4" />
+                        </Link>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -927,14 +1246,15 @@ export function CifraViewerClient({
               {activeQueue ? (
                 <>
                   {activeQueue.prev ? (
-                    <Link
-                      href={activeQueue.prev.href}
+                    <button
+                      type="button"
+                      onClick={() => handleSessionOrLinkNav("prev")}
                       aria-label={`Anterior: ${activeQueue.prev.title}`}
                       title={`Anterior: ${activeQueue.prev.title}`}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-200 bg-stone-50 text-zinc-700 hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-200 bg-stone-50 text-zinc-700 hover:border-orange-500/40 active:scale-95 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
                     >
                       <ChevronLeft className="h-4 w-4 text-orange-500" />
-                    </Link>
+                    </button>
                   ) : (
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-200/50 text-zinc-300 dark:border-zinc-800/50 dark:text-zinc-700">
                       <ChevronLeft className="h-4 w-4" />
@@ -942,14 +1262,30 @@ export function CifraViewerClient({
                   )}
 
                   {activeQueue.next ? (
-                    <Link
-                      href={activeQueue.next.href}
+                    <button
+                      type="button"
+                      onClick={() => handleSessionOrLinkNav("next")}
                       aria-label={`Próxima: ${activeQueue.next.title}`}
                       title={`Próxima: ${activeQueue.next.title}`}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-200 bg-stone-50 text-zinc-700 hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                      className={`flex h-9 shrink-0 items-center gap-1 rounded-xl border px-2 text-xs font-bold transition active:scale-95 ${
+                        activeQueue.mode === "session"
+                          ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                          : "border-zinc-200 bg-stone-50 text-zinc-700 hover:border-orange-500/40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                      }`}
                     >
-                      <ChevronRight className="h-4 w-4 text-orange-500" />
-                    </Link>
+                      {activeQueue.mode === "session" && (
+                        <span className="max-w-[96px] truncate sm:max-w-[160px]">
+                          {activeQueue.next.title}
+                        </span>
+                      )}
+                      <ChevronRight
+                        className={`h-4 w-4 shrink-0 ${
+                          activeQueue.mode === "session"
+                            ? "text-emerald-500"
+                            : "text-orange-500"
+                        }`}
+                      />
+                    </button>
                   ) : (
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-200/50 text-zinc-300 dark:border-zinc-800/50 dark:text-zinc-700">
                       <ChevronRight className="h-4 w-4" />
@@ -1030,7 +1366,7 @@ export function CifraViewerClient({
                   {semitones !== 0 && (
                     <button
                       type="button"
-                      onClick={() => setSemitones(0)}
+                      onClick={resetTranspose}
                       aria-label="Restaurar tom original"
                       className="flex h-10 items-center gap-1 rounded-xl border border-zinc-300 px-2.5 text-xs font-bold text-zinc-700 hover:bg-zinc-100 active:scale-95 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
                     >
@@ -1047,7 +1383,7 @@ export function CifraViewerClient({
                 >
                   <button
                     type="button"
-                    onClick={() => setAccidentalPref("sharp")}
+                    onClick={() => updateAccidentalPref("sharp")}
                     className={`h-full rounded-lg px-2.5 transition ${
                       accidentalPref === "sharp"
                         ? "bg-orange-600 text-white shadow-xs"
@@ -1058,7 +1394,7 @@ export function CifraViewerClient({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAccidentalPref("flat")}
+                    onClick={() => updateAccidentalPref("flat")}
                     className={`h-full rounded-lg px-2.5 transition ${
                       accidentalPref === "flat"
                         ? "bg-orange-600 text-white shadow-xs"
@@ -1202,17 +1538,21 @@ export function CifraViewerClient({
                       {availableNavModes.map((m) => {
                         const isSelected = activeQueue.mode === m;
                         const Icon =
-                          m === "playlist"
-                            ? ListMusic
-                            : m === "artist"
-                              ? User
-                              : Tag;
+                          m === "session"
+                            ? Radio
+                            : m === "playlist"
+                              ? ListMusic
+                              : m === "artist"
+                                ? User
+                                : Tag;
                         const modeText =
-                          m === "playlist"
-                            ? "Repertório"
-                            : m === "artist"
-                              ? "Artista"
-                              : "Gênero";
+                          m === "session"
+                            ? "Sessão"
+                            : m === "playlist"
+                              ? "Repertório"
+                              : m === "artist"
+                                ? "Artista"
+                                : "Gênero";
                         return (
                           <button
                             key={m}
@@ -1238,15 +1578,16 @@ export function CifraViewerClient({
 
                   <div className="grid grid-cols-2 gap-2">
                     {activeQueue.prev ? (
-                      <Link
-                        href={activeQueue.prev.href}
-                        className="flex min-h-[40px] items-center gap-1.5 rounded-xl bg-zinc-100 px-2.5 text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 active:scale-[0.99] dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      <button
+                        type="button"
+                        onClick={() => handleSessionOrLinkNav("prev")}
+                        className="flex min-h-[40px] items-center gap-1.5 rounded-xl bg-zinc-100 px-2.5 text-left text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 active:scale-[0.99] dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
                       >
                         <ChevronLeft className="h-4 w-4 shrink-0 text-orange-500" />
                         <span className="truncate">
                           {activeQueue.prev.title}
                         </span>
-                      </Link>
+                      </button>
                     ) : (
                       <div className="flex min-h-[40px] items-center justify-center rounded-xl bg-zinc-100/40 px-2.5 text-xs text-zinc-400 dark:bg-zinc-900/40">
                         Início ({activeQueue.label})
@@ -1254,15 +1595,16 @@ export function CifraViewerClient({
                     )}
 
                     {activeQueue.next ? (
-                      <Link
-                        href={activeQueue.next.href}
+                      <button
+                        type="button"
+                        onClick={() => handleSessionOrLinkNav("next")}
                         className="flex min-h-[40px] items-center justify-end gap-1.5 rounded-xl bg-zinc-100 px-2.5 text-right text-xs font-semibold text-zinc-800 transition hover:bg-zinc-200 active:scale-[0.99] dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
                       >
                         <span className="truncate">
                           {activeQueue.next.title}
                         </span>
                         <ChevronRight className="h-4 w-4 shrink-0 text-orange-500" />
-                      </Link>
+                      </button>
                     ) : (
                       <div className="flex min-h-[40px] items-center justify-center rounded-xl bg-zinc-100/40 px-2.5 text-xs text-zinc-400 dark:bg-zinc-900/40">
                         Fim ({activeQueue.label})
