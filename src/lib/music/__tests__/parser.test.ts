@@ -5,6 +5,7 @@ import {
   parseToneString,
   parseCapoString,
 } from "../parser";
+import { serializeContentBlocksToRawText } from "../serialize";
 
 describe("Cifra Club HTML deterministic parser", () => {
   it("parses tone with capo shape notation and capo fret number", () => {
@@ -151,5 +152,25 @@ Gm7         C7(4/9)     F#m7
         lyric: "    Cadê você, que solidão",
       },
     ]);
+  });
+
+  it("round-trips ContentBlock[] through serializeContentBlocksToRawText and parseRawCifraText", () => {
+    const blocks = [
+      { type: "section" as const, label: "Intro" },
+      { type: "chords_only" as const, chords: ["Em7", "G", "D4"] },
+      { type: "section" as const, label: "Verso" },
+      {
+        type: "lyric_line" as const,
+        chords: [
+          { chord: "Em7", charIndex: 0 },
+          { chord: "G", charIndex: 15 },
+        ],
+        lyric: "Today is gonna be the day",
+      },
+    ];
+
+    const serialized = serializeContentBlocksToRawText(blocks);
+    const reparsed = parseRawCifraText(serialized);
+    expect(reparsed.blocks).toEqual(blocks);
   });
 });

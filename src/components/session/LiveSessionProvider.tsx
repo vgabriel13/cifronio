@@ -27,6 +27,7 @@ import {
   moveQueueItem as reduceMoveQueueItem,
   normalizeSessionCode,
   removeSongFromQueue as reduceRemoveSongFromQueue,
+  shouldActAsFallbackSnapshotProvider,
 } from "@/lib/session/sessionReducer";
 import {
   createSessionTransport,
@@ -278,6 +279,7 @@ export function LiveSessionProvider({
   const transportRef = useRef<SessionTransport | null>(null);
   const sessionRef = useRef<LiveSessionState | null>(null);
   const roleRef = useRef<SessionRole | null>(null);
+  const participantsRef = useRef<SessionParticipant[]>([]);
   const profileRef = useRef<SessionProfile>(profile);
   const isSyncedRef = useRef(true);
   const snapshotReceivedRef = useRef(false);
@@ -292,6 +294,7 @@ export function LiveSessionProvider({
 
   sessionRef.current = session;
   roleRef.current = role;
+  participantsRef.current = participants;
   profileRef.current = profile;
   isSyncedRef.current = isSynced;
 
@@ -380,6 +383,7 @@ export function LiveSessionProvider({
           setConnectionError(connected ? null : (error ?? null));
         },
         onPresenceChange: (list) => {
+          participantsRef.current = list;
           setParticipants(list);
         },
         onEvent: (event, payload) => {
@@ -389,7 +393,15 @@ export function LiveSessionProvider({
 
           if (event === "state:request") {
             const p = payload as { requesterId: string };
-            if (myRole === "host" && current && p.requesterId !== myId) {
+            if (!current || p.requesterId === myId) return;
+            const hasUsefulState = Boolean(
+              current.currentSongSlug || current.queue.length > 0
+            );
+            const canRespondAsHost = myRole === "host";
+            const canRespondAsFallback =
+              hasUsefulState &&
+              shouldActAsFallbackSnapshotProvider(participantsRef.current, myId);
+            if (canRespondAsHost || canRespondAsFallback) {
               void transport.send("state:snapshot", {
                 state: current,
                 targetId: p.requesterId,

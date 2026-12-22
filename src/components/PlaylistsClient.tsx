@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ListMusic,
@@ -11,11 +11,15 @@ import {
   X,
   ChevronRight,
   Smartphone,
+  Download,
+  Upload,
 } from "lucide-react";
 import type { Playlist } from "@/lib/types";
 import {
   createLocalPlaylist,
   deleteLocalPlaylist,
+  exportLocalPlaylistsBackup,
+  importLocalPlaylistsBackup,
   listLocalPlaylists,
   mergePlaylists,
   subscribeLocalStore,
@@ -31,6 +35,7 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Edit inline state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -91,15 +96,77 @@ export function PlaylistsClient({ initialPlaylists }: PlaylistsClientProps) {
     flashFeedback(`Repertório "${pl.name}" removido.`);
   };
 
+  const handleExport = () => {
+    try {
+      const json = exportLocalPlaylistsBackup();
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `cifronio-repertorios-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      flashFeedback("Backup dos repertórios exportado!");
+    } catch {
+      flashFeedback("Não foi possível exportar o backup.");
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const { importedPlaylists, importedSongMemories } =
+        importLocalPlaylistsBackup(text);
+      setPlaylists(mergePlaylists(listLocalPlaylists(), initialPlaylists));
+      flashFeedback(
+        `Importados ${importedPlaylists} ${importedPlaylists === 1 ? "repertório" : "repertórios"} e ${importedSongMemories} tons salvos!`
+      );
+    } catch (err) {
+      flashFeedback(
+        err instanceof Error ? err.message : "Arquivo de backup inválido."
+      );
+    }
+  };
+
   return (
     <div className="mx-auto max-w-3xl space-y-6 px-4 pt-5 pb-24">
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h1 className="text-2xl font-bold tracking-tight">Meus Repertórios</h1>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-            <Smartphone className="h-3.5 w-3.5" />
-            Salvo no seu dispositivo
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <Smartphone className="h-3.5 w-3.5" />
+              Salvo no seu dispositivo
+            </span>
+            <button
+              type="button"
+              onClick={handleExport}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-zinc-300 bg-white px-2.5 text-[11px] font-bold text-zinc-700 transition hover:border-orange-500/50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Exportar
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-zinc-300 bg-white px-2.5 text-[11px] font-bold text-zinc-700 transition hover:border-orange-500/50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Importar
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleImportFile}
+              className="hidden"
+            />
+          </div>
         </div>
         <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
           Crie listas para ensaios, rodas de violão ou shows, com ordem e tom

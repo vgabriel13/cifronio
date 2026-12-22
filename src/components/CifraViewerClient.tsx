@@ -33,6 +33,7 @@ import {
   SlidersHorizontal,
   Activity,
   Radio,
+  Pencil,
 } from "lucide-react";
 import type {
   AccidentalPreference,
@@ -44,6 +45,7 @@ import type {
 } from "@/lib/types";
 import { ChordSheetRenderer } from "@/components/ChordSheetRenderer";
 import { AddToPlaylistSheet } from "@/components/AddToPlaylistSheet";
+import { EditSongModal } from "@/components/EditSongModal";
 import { SessionStatusBar } from "@/components/session/SessionStatusBar";
 import { useLiveSession } from "@/components/session/LiveSessionProvider";
 import { buildSessionNavQueue } from "@/lib/session/sessionReducer";
@@ -51,6 +53,7 @@ import { useTheme } from "@/components/ThemeProvider";
 import { useChordAudioSync } from "@/hooks/useChordAudioSync";
 import { useDynamicBeatScroll } from "@/hooks/useDynamicBeatScroll";
 import { useViewportProfile } from "@/hooks/useViewportProfile";
+import { useWakeLock } from "@/hooks/useWakeLock";
 import type { FollowerSensitivity } from "@/lib/audio/chordFollower";
 import {
   ALL_SCROLL_SPEEDS,
@@ -142,7 +145,7 @@ function buildPlaylistNavQueue(
 }
 
 export function CifraViewerClient({
-  song,
+  song: initialSong,
   playlistIdParam = null,
   playlistContext: serverPlaylistContext = null,
   suggestions = [],
@@ -153,6 +156,31 @@ export function CifraViewerClient({
   const { theme, toggleTheme } = useTheme();
   const viewport = useViewportProfile();
   const live = useLiveSession();
+
+  const [song, setSong] = useState<Song>(initialSong);
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
+
+  useWakeLock(true);
+
+  useEffect(() => {
+    setSong(initialSong);
+  }, [initialSong]);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/session")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data && data.authenticated) {
+          setIsAdminAuthenticated(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const songSummary = useMemo<SongSummary>(
     () => ({
@@ -697,11 +725,22 @@ export function CifraViewerClient({
             </div>
           </div>
 
-          {/* Right: ONLY Quick Auto-Scroll Control (Play/Pause + Dynamic / 0,25x..2x) */}
+          {/* Right: Admin edit (when unlocked) + Quick Auto-Scroll Control */}
           <div
             ref={speedPickerRef}
             className="relative flex shrink-0 items-center gap-1"
           >
+            {isAdminAuthenticated && (
+              <button
+                type="button"
+                onClick={() => setShowEditModal(true)}
+                aria-label="Editar cifra"
+                title="Editar metadados e letra/acordes (Admin)"
+                className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-300 bg-white text-zinc-700 transition hover:border-orange-500/50 hover:text-orange-600 active:scale-95 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:text-orange-400"
+              >
+                <Pencil className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={dynamicScroll.toggleScrolling}
@@ -1624,6 +1663,16 @@ export function CifraViewerClient({
         transposeSemitones={semitones}
         onClose={() => setShowAddSheet(false)}
       />
+
+      {/* Admin Full Song Editor */}
+      {isAdminAuthenticated && (
+        <EditSongModal
+          song={song}
+          open={showEditModal}
+          onClose={() => setShowEditModal(false)}
+          onUpdated={(updated) => setSong(updated)}
+        />
+      )}
     </div>
   );
 }

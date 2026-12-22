@@ -7,6 +7,7 @@ import { LiveSessionProvider } from "@/components/session/LiveSessionProvider";
 import { SessionModal } from "@/components/session/SessionModal";
 import { SessionQueueDrawer } from "@/components/session/SessionQueueDrawer";
 import { SessionSuggestionToast } from "@/components/session/SessionSuggestionToast";
+import { ServiceWorkerRegistrar } from "@/components/ServiceWorkerRegistrar";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -89,6 +90,7 @@ export default function RootLayout({
             <SessionSuggestionToast />
           </LiveSessionProvider>
         </ThemeProvider>
+        <ServiceWorkerRegistrar />
         {process.env.VERCEL && (
           <Script src="/_vercel/insights/script.js" strategy="afterInteractive" />
         )}

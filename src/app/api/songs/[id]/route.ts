@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { deleteSong, getSongById, updateSong } from "@/lib/data/repository";
 import { requireWriteAuth } from "@/lib/security/auth";
-import { validateUuidLike } from "@/lib/security/validation";
+import { validateContentBlocks, validateUuidLike } from "@/lib/security/validation";
 
 export async function GET(
   _request: Request,
@@ -48,7 +48,17 @@ export async function PATCH(
       genre?: string;
       original_key?: string;
       capo?: number;
+      content_blocks?: unknown;
     };
+
+    let validatedContentBlocks = undefined;
+    if (body.content_blocks !== undefined) {
+      const check = validateContentBlocks(body.content_blocks);
+      if (!check.ok) {
+        return NextResponse.json({ error: check.error }, { status: 400 });
+      }
+      validatedContentBlocks = check.blocks;
+    }
 
     const updated = await updateSong(id, {
       title: body.title?.slice(0, 160),
@@ -56,6 +66,7 @@ export async function PATCH(
       genre: body.genre?.slice(0, 40),
       original_key: body.original_key?.slice(0, 8),
       capo: body.capo,
+      ...(validatedContentBlocks ? { content_blocks: validatedContentBlocks } : {}),
     });
 
     if (!updated) {

@@ -3,6 +3,7 @@ import { inferAccidentalPreference } from "@/lib/music/transpose";
 import type {
   LiveSessionState,
   SessionKeyChange,
+  SessionParticipant,
   SessionPlaybackState,
   SessionQueueItem,
   SessionSuggestion,
@@ -389,4 +390,23 @@ export function buildSessionNavQueue(
         }
       : null,
   };
+}
+
+/**
+ * Determines whether a follower should answer `state:request` with the current
+ * session snapshot when no host is currently present in the room.
+ * Picks the earliest-joined participant (tie-breaking lexicographically by clientId).
+ */
+export function shouldActAsFallbackSnapshotProvider(
+  participants: SessionParticipant[],
+  myClientId: string
+): boolean {
+  if (!myClientId || participants.length === 0) return false;
+  if (participants.some((p) => p.role === "host")) return false;
+
+  const sorted = [...participants].sort((a, b) => {
+    if (a.joinedAt !== b.joinedAt) return a.joinedAt - b.joinedAt;
+    return a.clientId.localeCompare(b.clientId);
+  });
+  return sorted[0]?.clientId === myClientId;
 }

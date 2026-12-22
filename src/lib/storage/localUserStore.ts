@@ -549,3 +549,188 @@ export function clearAudioCalibration(): void {
     // Ignore errors
   }
 }
+
+// =============================================================================
+// Portable JSON Backup Export / Import (Playlists + Per-Song Key Memory)
+// =============================================================================
+
+export interface PlaylistsBackupPayload {
+  version: 1;
+  exportedAt: string;
+  playlists: PlaylistWithSongs[];
+  songMemory: Record<string, SongMemoryEntry>;
+}
+
+/**
+ * Pure parser and validator for Cifrônio local playlist backup JSON files.
+ * Clamps transpose values to -11..11 and rejects invalid structures with a
+ * user-friendly Portuguese error message.
+ */
+export function parsePlaylistsBackupJson(rawJson: string): {
+  playlists: PlaylistWithSongs[];
+  songMemory: Record<string, SongMemoryEntry>;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("Arquivo inválido: não é um JSON válido.");
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Formato de backup inválido.");
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.playlists)) {
+    throw new Error("Backup inválido: lista de repertórios ausente.");
+  }
+
+  const playlists: PlaylistWithSongs[] = [];
+  for (const rawPl of obj.playlists) {
+    if (!rawPl || typeof rawPl !== "object") continue;
+    const pl = rawPl as Record<string, unknown>;
+    const id = typeof pl.id === "string" && pl.id.trim() ? pl.id.trim() : "";
+    const name =
+      typeof pl.name === "string" && pl.name.trim() ? pl.name.trim().slice(0, 100) : "";
+    if (!id || !name) continue;
+
+    const rawSongs = Array.isArray(pl.songs) ? pl.songs : [];
+    const songs: PlaylistSongItem[] = [];
+    for (let i = 0; i < rawSongs.length; i++) {
+      const rawItem = rawSongs[i];
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as Record<string, unknown>;
+      const song = item.song as SongSummary | undefined;
+      if (!song || typeof song !== "object" || typeof song.id !== "string" || typeof song.slug !== "string") {
+        continue;
+      }
+      const rawSemi = Number(item.transpose_semitones);
+      const clampedSemi = Number.isFinite(rawSemi)
+        ? Math.max(-11, Math.min(11, Math.round(rawSemi)))
+        : 0;
+      const songId = typeof item.song_id === "string" && item.song_id ? item.song_id : song.id;
+
+      songs.push({
+        id:
+          typeof item.id === "string" && item.id.trim()
+            ? item.id.trim()
+            : `pls-imp-${songs.length}`,
+        playlist_id: id,
+        song_id: songId,
+        transpose_semitones: clampedSemi,
+        position: songs.length,
+        song: {
+          id: song.id,
+          slug: song.slug,
+          title: typeof song.title === "string" ? song.title : song.slug,
+          artist: typeof song.artist === "string" ? song.artist : "Artista",
+          genre: typeof song.genre === "string" ? song.genre : "Outros",
+          original_key: typeof song.original_key === "string" ? song.original_key : "C",
+          capo: Number.isFinite(Number(song.capo))
+            ? Math.max(0, Math.min(12, Math.round(Number(song.capo))))
+            : 0,
+          created_at:
+            typeof song.created_at === "string"
+              ? song.created_at
+              : new Date().toISOString(),
+        },
+      });
+    }
+
+    playlists.push({
+      id,
+      name,
+      description:
+        typeof pl.description === "string" ? pl.description.trim().slice(0, 300) : "",
+      created_at:
+        typeof pl.created_at === "string" && pl.created_at
+          ? pl.created_at
+          : new Date().toISOString(),
+      song_count: songs.length,
+      songs,
+    });
+  }
+
+  const songMemory: Record<string, SongMemoryEntry> = {};
+  if (obj.songMemory && typeof obj.songMemory === "object" && !Array.isArray(obj.songMemory)) {
+    for (const [songId, rawEntry] of Object.entries(
+      obj.songMemory as Record<string, unknown>
+    )) {
+      if (!songId || !rawEntry || typeof rawEntry !== "object") continue;
+      const e = rawEntry as Record<string, unknown>;
+      const rawSemi = Number(e.semitones);
+      const semitones = Number.isFinite(rawSemi)
+        ? Math.max(-11, Math.min(11, Math.round(rawSemi)))
+        : 0;
+      const entry: SongMemoryEntry = {
+        semitones,
+        updatedAt:
+          typeof e.updatedAt === "string" && e.updatedAt
+            ? e.updatedAt
+            : new Date().toISOString(),
+      };
+      if (e.accidentalPref === "sharp" || e.accidentalPref === "flat") {
+        entry.accidentalPref = e.accidentalPref;
+      }
+      if (e.scrollSpeed === "dynamic" || typeof e.scrollSpeed === "number") {
+        entry.scrollSpeed = e.scrollSpeed as ScrollSpeedSetting;
+      }
+      songMemory[songId] = entry;
+    }
+  }
+
+  return { playlists, songMemory };
+}
+
+export function exportLocalPlaylistsBackup(): string {
+  const payload: PlaylistsBackupPayload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    playlists: readRawPlaylists(),
+    songMemory: readSongMemoryMap(),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function importLocalPlaylistsBackup(rawJson: string): {
+  importedPlaylists: number;
+  importedSongMemories: number;
+} {
+  const parsed = parsePlaylistsBackupJson(rawJson);
+
+  if (isBrowser()) {
+    const existingPlaylists = readRawPlaylists();
+    const byId = new Map<string, PlaylistWithSongs>();
+    for (const pl of existingPlaylists) {
+      byId.set(pl.id, pl);
+    }
+    for (const importedPl of parsed.playlists) {
+      byId.set(importedPl.id, importedPl);
+    }
+    const mergedPlaylists = Array.from(byId.values()).sort((a, b) =>
+      (b.created_at || "").localeCompare(a.created_at || "")
+    );
+    writeRawPlaylists(mergedPlaylists);
+
+    const existingMemory = readSongMemoryMap();
+    const mergedMemory: Record<string, SongMemoryEntry> = { ...existingMemory };
+    for (const [songId, entry] of Object.entries(parsed.songMemory)) {
+      const prev = mergedMemory[songId];
+      if (!prev || (entry.updatedAt || "").localeCompare(prev.updatedAt || "") >= 0) {
+        mergedMemory[songId] = entry;
+      }
+    }
+    try {
+      window.localStorage.setItem(SONG_MEMORY_KEY, JSON.stringify(mergedMemory));
+      notifyStoreChange();
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  return {
+    importedPlaylists: parsed.playlists.length,
+    importedSongMemories: Object.keys(parsed.songMemory).length,
+  };
+}

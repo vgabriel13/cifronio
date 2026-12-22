@@ -13,6 +13,7 @@ import {
   moveQueueItem,
   normalizeSessionCode,
   removeSongFromQueue,
+  shouldActAsFallbackSnapshotProvider,
 } from "../sessionReducer";
 
 const songA: SongSummary = {
@@ -167,5 +168,53 @@ describe("sessionReducer", () => {
     expect(nav?.label).toBe("Sessão XYZ-789");
     expect(nav?.prev?.slug).toBe("musica-a");
     expect(nav?.next).toBeNull();
+  });
+
+  it("elects the oldest follower as fallback snapshot provider only when host is absent", () => {
+    const host = {
+      clientId: "host-1",
+      name: "Maestro",
+      instrument: "Violão",
+      role: "host" as const,
+      isSynced: true,
+      joinedAt: 100,
+    };
+    const f1 = {
+      clientId: "f-b",
+      name: "Ana",
+      instrument: "Voz",
+      role: "follower" as const,
+      isSynced: true,
+      joinedAt: 200,
+    };
+    const f2 = {
+      clientId: "f-a",
+      name: "Beto",
+      instrument: "Baixo",
+      role: "follower" as const,
+      isSynced: true,
+      joinedAt: 200,
+    };
+    const f3 = {
+      clientId: "f-c",
+      name: "Caio",
+      instrument: "Cavaquinho",
+      role: "follower" as const,
+      isSynced: true,
+      joinedAt: 300,
+    };
+
+    // Host present -> nobody acts as fallback
+    expect(shouldActAsFallbackSnapshotProvider([host, f1, f2], "f-a")).toBe(false);
+    expect(shouldActAsFallbackSnapshotProvider([host, f1, f2], "host-1")).toBe(false);
+
+    // Host absent -> earliest joinedAt (tie-break by clientId: f-a before f-b)
+    expect(shouldActAsFallbackSnapshotProvider([f3, f1, f2], "f-a")).toBe(true);
+    expect(shouldActAsFallbackSnapshotProvider([f3, f1, f2], "f-b")).toBe(false);
+    expect(shouldActAsFallbackSnapshotProvider([f3, f1, f2], "f-c")).toBe(false);
+
+    // Empty or unknown clientId -> false
+    expect(shouldActAsFallbackSnapshotProvider([], "f-a")).toBe(false);
+    expect(shouldActAsFallbackSnapshotProvider([f1], "")).toBe(false);
   });
 });

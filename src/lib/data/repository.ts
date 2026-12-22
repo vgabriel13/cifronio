@@ -719,12 +719,13 @@ export async function updateSong(
     genre?: string;
     original_key?: string;
     capo?: number;
+    content_blocks?: ContentBlock[];
   }
 ): Promise<Song | null> {
   const supabase = getSupabaseAdminClient();
 
   if (supabase) {
-    const payload: Record<string, string | number> = {};
+    const payload: Record<string, string | number | ContentBlock[]> = {};
     if (patch.title !== undefined) payload.title = patch.title.trim();
     if (patch.artist !== undefined) payload.artist = patch.artist.trim();
     if (patch.genre !== undefined) payload.genre = normalizeGenre(patch.genre);
@@ -732,6 +733,8 @@ export async function updateSong(
       payload.original_key = patch.original_key.trim();
     if (patch.capo !== undefined)
       payload.capo = Math.max(0, Math.min(12, Number(patch.capo) || 0));
+    if (patch.content_blocks !== undefined)
+      payload.content_blocks = patch.content_blocks;
 
     const { data, error } = await supabase
       .from("songs")
@@ -760,6 +763,8 @@ export async function updateSong(
     song.original_key = patch.original_key.trim();
   if (patch.capo !== undefined)
     song.capo = Math.max(0, Math.min(12, Number(patch.capo) || 0));
+  if (patch.content_blocks !== undefined)
+    song.content_blocks = patch.content_blocks;
   writeLocalStore(store);
   return song;
 }
