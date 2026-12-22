@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
+import Script from "next/script";
 import "./globals.css";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { LiveSessionProvider } from "@/components/session/LiveSessionProvider";
@@ -24,6 +25,15 @@ export const metadata: Metadata = {
   description:
     "Organize, transponha e toque cifras musicais com ergonomia mobile para rodas de violão e ensaios.",
   manifest: "/manifest.webmanifest",
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "32x32" },
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+    ],
+    apple: [
+      { url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+    ],
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
@@ -79,6 +89,9 @@ export default function RootLayout({
             <SessionSuggestionToast />
           </LiveSessionProvider>
         </ThemeProvider>
+        {process.env.VERCEL && (
+          <Script src="/_vercel/insights/script.js" strategy="afterInteractive" />
+        )}
       </body>
     </html>
   );

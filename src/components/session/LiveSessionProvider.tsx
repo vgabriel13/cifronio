@@ -183,6 +183,7 @@ export interface LiveSessionContextValue {
   role: SessionRole | null;
   participants: SessionParticipant[];
   isConnected: boolean;
+  connectionError: string | null;
   isSynced: boolean;
   transportMode: SessionTransportMode;
   dismissedSuggestionIds: Set<string>;
@@ -261,6 +262,7 @@ export function LiveSessionProvider({
   const [role, setRole] = useState<SessionRole | null>(null);
   const [participants, setParticipants] = useState<SessionParticipant[]>([]);
   const [isConnected, setIsConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [isSynced, setIsSyncedState] = useState(true);
   const [transportMode, setTransportMode] =
     useState<SessionTransportMode>("local");
@@ -282,6 +284,8 @@ export function LiveSessionProvider({
   const joinedAtRef = useRef<number>(Date.now());
   const keyBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPlaybackSendRef = useRef<number>(0);
+  const lastSentScrollRatioRef = useRef<number | null>(null);
+  const lastSentIsScrollingRef = useRef<boolean | null>(null);
   const playbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPlaybackRef = useRef<SessionPlaybackState | null>(null);
   const restoringRef = useRef(false);
@@ -328,7 +332,10 @@ export function LiveSessionProvider({
       await tr.disconnect();
     }
     setIsConnected(false);
+    setConnectionError(null);
     setParticipants([]);
+    lastSentScrollRatioRef.current = null;
+    lastSentIsScrollingRef.current = null;
   }, []);
 
   const connectWithRole = useCallback(
@@ -368,8 +375,9 @@ export function LiveSessionProvider({
       const selfParticipant = buildParticipant(activeProfile, targetRole, true);
 
       await transport.connect(selfParticipant, {
-        onStatusChange: (connected) => {
+        onStatusChange: (connected, error) => {
           setIsConnected(connected);
+          setConnectionError(connected ? null : (error ?? null));
         },
         onPresenceChange: (list) => {
           setParticipants(list);
@@ -801,29 +809,46 @@ export function LiveSessionProvider({
       };
       sessionRef.current = nextState;
 
+      // Skip redundant micro-scroll broadcasts to save Realtime fan-out quota
+      if (
+        !partial.immediate &&
+        nextPlayback.mode === "scroll" &&
+        lastSentScrollRatioRef.current !== null &&
+        Math.abs(nextPlayback.scrollRatio - lastSentScrollRatioRef.current) < 0.005 &&
+        lastSentIsScrollingRef.current === nextPlayback.isScrolling
+      ) {
+        return;
+      }
+
       const now = Date.now();
       const elapsed = now - lastPlaybackSendRef.current;
+      const THROTTLE_MS = 600;
 
-      if (partial.immediate || elapsed >= 180) {
+      const sendNow = (payload: SessionPlaybackState) => {
+        lastPlaybackSendRef.current = Date.now();
+        lastSentScrollRatioRef.current = payload.scrollRatio;
+        lastSentIsScrollingRef.current = payload.isScrolling;
+        void transportRef.current?.send("beat:sync", payload);
+      };
+
+      if (partial.immediate || elapsed >= THROTTLE_MS) {
         if (playbackTimerRef.current) {
           clearTimeout(playbackTimerRef.current);
           playbackTimerRef.current = null;
         }
-        lastPlaybackSendRef.current = now;
         pendingPlaybackRef.current = null;
-        void transportRef.current?.send("beat:sync", nextPlayback);
+        sendNow(nextPlayback);
       } else {
         pendingPlaybackRef.current = nextPlayback;
         if (!playbackTimerRef.current) {
           playbackTimerRef.current = setTimeout(() => {
             playbackTimerRef.current = null;
             if (pendingPlaybackRef.current) {
-              lastPlaybackSendRef.current = Date.now();
               const payload = pendingPlaybackRef.current;
               pendingPlaybackRef.current = null;
-              void transportRef.current?.send("beat:sync", payload);
+              sendNow(payload);
             }
-          }, 180 - elapsed);
+          }, THROTTLE_MS - elapsed);
         }
       }
     },
@@ -1000,6 +1025,7 @@ export function LiveSessionProvider({
       role,
       participants,
       isConnected,
+      connectionError,
       isSynced,
       transportMode,
       dismissedSuggestionIds,
@@ -1037,6 +1063,7 @@ export function LiveSessionProvider({
       role,
       participants,
       isConnected,
+      connectionError,
       isSynced,
       transportMode,
       dismissedSuggestionIds,

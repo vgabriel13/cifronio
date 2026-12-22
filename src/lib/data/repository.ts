@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import { revalidateTag, unstable_cache } from "next/cache";
 import type {
   CatalogFacets,
   ContentBlock,
@@ -31,6 +32,38 @@ import { createInitialSeedData, type LocalStoreData } from "@/lib/data/seed";
 const LOCAL_DATA_FILE = path.join(process.cwd(), ".cifronio-local-data.json");
 
 let memoryFallbackStore: LocalStoreData | null = null;
+
+const FACETS_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedFacets: { value: CatalogFacets; expiresAt: number } | null = null;
+
+export function invalidateCatalogFacetsCache(): void {
+  cachedFacets = null;
+}
+
+const CACHE_REVALIDATE_SECONDS = 300;
+
+function safeRevalidateTag(tag: string): void {
+  try {
+    revalidateTag(tag);
+  } catch {
+    // Ignore outside Next.js server request context (e.g. Vitest / CLI scripts)
+  }
+}
+
+async function cachedSupabaseCall<T>(
+  keyParts: string[],
+  tags: string[],
+  revalidate: number,
+  fn: () => Promise<T>
+): Promise<T> {
+  try {
+    const cached = unstable_cache(fn, keyParts, { tags, revalidate });
+    return await cached();
+  } catch {
+    // Fallback when running outside Next.js server cache context (e.g. Vitest / CLI)
+    return fn();
+  }
+}
 
 export function getStorageMode(): "supabase" | "local" {
   return isSupabaseConfigured() ? "supabase" : "local";
@@ -189,43 +222,119 @@ export async function listSongs(
 }
 
 /**
- * Fetches lightweight (genre, artist) tuples only—never content_blocks—to build
- * genre and artist filter chips cleanly even with thousands of songs.
+ * Fetches aggregated genre/artist facets (via SQL RPC when available, with a
+ * 5-minute in-memory cache and paginated fallback) without loading content_blocks.
  */
 export async function getCatalogFacets(): Promise<CatalogFacets> {
   const supabase = getSupabaseServerClient();
-  let pairs: Array<{ genre: string; artist: string }> = [];
 
   if (supabase) {
-    let offset = 0;
-    const pageSize = 1000;
-    while (offset < 20000) {
-      const { data, error } = await supabase
-        .from("songs")
-        .select("genre, artist")
-        .order("id", { ascending: true })
-        .range(offset, offset + pageSize - 1);
-
-      if (error) throw new Error(error.message);
-      if (!data || data.length === 0) break;
-
-      for (const row of data as Array<{ genre?: string; artist?: string }>) {
-        pairs.push({
-          genre: normalizeGenre(row.genre),
-          artist: (row.artist ?? "Artista Desconhecido").trim(),
-        });
-      }
-
-      if (data.length < pageSize) break;
-      offset += pageSize;
+    if (cachedFacets && Date.now() < cachedFacets.expiresAt) {
+      return cachedFacets.value;
     }
-  } else {
-    const store = readLocalStore();
-    pairs = store.songs.map((s) => ({
-      genre: normalizeGenre(s.genre),
-      artist: s.artist.trim(),
-    }));
+
+    const result = await cachedSupabaseCall(
+      ["catalog-facets-v1"],
+      ["catalog-facets", "songs"],
+      CACHE_REVALIDATE_SECONDS,
+      async () => {
+        const genreMap = new Map<string, number>();
+        const artistGenreMap = new Map<
+          string,
+          { artist: string; genre: string; count: number }
+        >();
+        let totalSongs = 0;
+
+        const addEntry = (
+          rawGenre?: string | null,
+          rawArtist?: string | null,
+          count = 1
+        ) => {
+          const n = Number(count) || 0;
+          if (n <= 0) return;
+          const genre = normalizeGenre(rawGenre);
+          const artist =
+            (rawArtist ?? "Artista Desconhecido").trim() ||
+            "Artista Desconhecido";
+          totalSongs += n;
+          genreMap.set(genre, (genreMap.get(genre) ?? 0) + n);
+          const key = `${genre.toLowerCase()}::${artist.toLowerCase()}`;
+          const existing = artistGenreMap.get(key);
+          if (existing) {
+            existing.count += n;
+          } else {
+            artistGenreMap.set(key, { artist, genre, count: n });
+          }
+        };
+
+        const { data: rpcData, error: rpcError } = await supabase.rpc(
+          "get_catalog_facets"
+        );
+
+        if (!rpcError && Array.isArray(rpcData)) {
+          for (const row of rpcData as Array<{
+            genre?: string | null;
+            artist?: string | null;
+            song_count?: number | string | null;
+          }>) {
+            addEntry(row.genre, row.artist, Number(row.song_count) || 0);
+          }
+        } else {
+          let offset = 0;
+          const pageSize = 1000;
+          while (offset < 50000) {
+            const { data, error } = await supabase
+              .from("songs")
+              .select("genre, artist")
+              .order("id", { ascending: true })
+              .range(offset, offset + pageSize - 1);
+
+            if (error) throw new Error(error.message);
+            if (!data || data.length === 0) break;
+
+            for (const row of data as Array<{ genre?: string; artist?: string }>) {
+              addEntry(row.genre, row.artist, 1);
+            }
+
+            if (data.length < pageSize) break;
+            offset += pageSize;
+          }
+        }
+
+        const genres = Array.from(genreMap.entries())
+          .map(([name, count]) => ({ name, count }))
+          .sort((a, b) =>
+            b.count !== a.count
+              ? b.count - a.count
+              : a.name.localeCompare(b.name, "pt-BR")
+          );
+
+        const artistsByGenre = Array.from(artistGenreMap.values()).sort((a, b) =>
+          b.count !== a.count
+            ? b.count - a.count
+            : a.artist.localeCompare(b.artist, "pt-BR")
+        );
+
+        return {
+          totalSongs,
+          genres,
+          artistsByGenre,
+        } satisfies CatalogFacets;
+      }
+    );
+
+    cachedFacets = {
+      value: result,
+      expiresAt: Date.now() + FACETS_CACHE_TTL_MS,
+    };
+    return result;
   }
+
+  const store = readLocalStore();
+  const pairs = store.songs.map((s) => ({
+    genre: normalizeGenre(s.genre),
+    artist: s.artist.trim(),
+  }));
 
   const genreMap = new Map<string, number>();
   const artistGenreMap = new Map<string, { artist: string; genre: string; count: number }>();
@@ -327,33 +436,52 @@ export async function getSongCompanionData(
   let sameHarmonicSongs: SongSummary[] = [];
 
   if (supabase) {
-    const [artistRes, genreRes, keyRes] = await Promise.all([
-      supabase
-        .from("songs")
-        .select(SONG_SUMMARY_COLUMNS)
-        .ilike("artist", song.artist)
-        .order("title", { ascending: true })
-        .limit(200),
-      supabase
-        .from("songs")
-        .select(SONG_SUMMARY_COLUMNS)
-        .ilike("genre", normalizedGenre)
-        .order("artist", { ascending: true })
-        .order("title", { ascending: true })
-        .limit(400),
-      equivalentKeys.length > 0
-        ? supabase
+    const fetched = await cachedSupabaseCall(
+      [
+        "song-companion-v1",
+        song.id,
+        song.artist.toLowerCase(),
+        normalizedGenre.toLowerCase(),
+        song.original_key,
+      ],
+      ["songs"],
+      CACHE_REVALIDATE_SECONDS,
+      async () => {
+        const [artistRes, genreRes, keyRes] = await Promise.all([
+          supabase
             .from("songs")
             .select(SONG_SUMMARY_COLUMNS)
-            .in("original_key", equivalentKeys)
-            .order("created_at", { ascending: false })
-            .limit(80)
-        : Promise.resolve({ data: [] as SongSummary[], error: null }),
-    ]);
+            .ilike("artist", song.artist)
+            .order("title", { ascending: true })
+            .limit(80),
+          supabase
+            .from("songs")
+            .select(SONG_SUMMARY_COLUMNS)
+            .ilike("genre", normalizedGenre)
+            .order("artist", { ascending: true })
+            .order("title", { ascending: true })
+            .limit(120),
+          equivalentKeys.length > 0
+            ? supabase
+                .from("songs")
+                .select(SONG_SUMMARY_COLUMNS)
+                .in("original_key", equivalentKeys)
+                .order("created_at", { ascending: false })
+                .limit(40)
+            : Promise.resolve({ data: [] as SongSummary[], error: null }),
+        ]);
 
-    sameArtistSongs = ((artistRes.data ?? []) as SongSummary[]).map(toSongSummary);
-    sameGenreSongs = ((genreRes.data ?? []) as SongSummary[]).map(toSongSummary);
-    sameHarmonicSongs = ((keyRes.data ?? []) as SongSummary[]).map(toSongSummary);
+        return {
+          sameArtistSongs: ((artistRes.data ?? []) as SongSummary[]).map(toSongSummary),
+          sameGenreSongs: ((genreRes.data ?? []) as SongSummary[]).map(toSongSummary),
+          sameHarmonicSongs: ((keyRes.data ?? []) as SongSummary[]).map(toSongSummary),
+        };
+      }
+    );
+
+    sameArtistSongs = fetched.sameArtistSongs;
+    sameGenreSongs = fetched.sameGenreSongs;
+    sameHarmonicSongs = fetched.sameHarmonicSongs;
   } else {
     const all = readLocalStore().songs.map(toSongSummary);
     const aLower = song.artist.trim().toLowerCase();
@@ -468,14 +596,21 @@ export async function getSongBySlug(slug: string): Promise<Song | null> {
   const supabase = getSupabaseServerClient();
 
   if (supabase) {
-    const { data, error } = await supabase
-      .from("songs")
-      .select("*")
-      .eq("slug", slug)
-      .maybeSingle();
+    return cachedSupabaseCall(
+      ["song-by-slug-v1", slug],
+      ["songs", `song:${slug}`],
+      CACHE_REVALIDATE_SECONDS,
+      async () => {
+        const { data, error } = await supabase
+          .from("songs")
+          .select("*")
+          .eq("slug", slug)
+          .maybeSingle();
 
-    if (error) throw new Error(error.message);
-    return (data as Song | null) ?? null;
+        if (error) throw new Error(error.message);
+        return (data as Song | null) ?? null;
+      }
+    );
   }
 
   const store = readLocalStore();
@@ -545,6 +680,9 @@ export async function createSong(input: CreateSongInput): Promise<Song> {
       .single();
 
     if (error) throw new Error(error.message);
+    invalidateCatalogFacetsCache();
+    safeRevalidateTag("songs");
+    safeRevalidateTag("catalog-facets");
     return data as Song;
   }
 
@@ -603,6 +741,12 @@ export async function updateSong(
       .maybeSingle();
 
     if (error) throw new Error(error.message);
+    if (data) {
+      invalidateCatalogFacetsCache();
+      safeRevalidateTag("songs");
+      safeRevalidateTag("catalog-facets");
+      if ((data as Song).slug) safeRevalidateTag(`song:${(data as Song).slug}`);
+    }
     return (data as Song | null) ?? null;
   }
 
@@ -626,6 +770,9 @@ export async function deleteSong(id: string): Promise<boolean> {
   if (supabase) {
     const { error } = await supabase.from("songs").delete().eq("id", id);
     if (error) throw new Error(error.message);
+    invalidateCatalogFacetsCache();
+    safeRevalidateTag("songs");
+    safeRevalidateTag("catalog-facets");
     return true;
   }
 
@@ -641,23 +788,30 @@ export async function listPlaylists(): Promise<Playlist[]> {
   const supabase = getSupabaseServerClient();
 
   if (supabase) {
-    const { data: playlists, error } = await supabase
-      .from("playlists")
-      .select("*, playlist_songs(count)")
-      .order("created_at", { ascending: false });
+    return cachedSupabaseCall(
+      ["playlists-list-v1"],
+      ["playlists"],
+      CACHE_REVALIDATE_SECONDS,
+      async () => {
+        const { data: playlists, error } = await supabase
+          .from("playlists")
+          .select("*, playlist_songs(count)")
+          .order("created_at", { ascending: false });
 
-    if (error) throw new Error(error.message);
+        if (error) throw new Error(error.message);
 
-    return (playlists ?? []).map((p: Record<string, unknown>) => {
-      const counts = p.playlist_songs as Array<{ count: number }> | undefined;
-      return {
-        id: String(p.id),
-        name: String(p.name),
-        description: String(p.description ?? ""),
-        created_at: String(p.created_at),
-        song_count: counts?.[0]?.count ?? 0,
-      };
-    });
+        return (playlists ?? []).map((p: Record<string, unknown>) => {
+          const counts = p.playlist_songs as Array<{ count: number }> | undefined;
+          return {
+            id: String(p.id),
+            name: String(p.name),
+            description: String(p.description ?? ""),
+            created_at: String(p.created_at),
+            song_count: counts?.[0]?.count ?? 0,
+          };
+        });
+      }
+    );
   }
 
   const store = readLocalStore();
@@ -751,6 +905,7 @@ export async function createPlaylist(
       .single();
 
     if (error) throw new Error(error.message);
+    safeRevalidateTag("playlists");
     return { ...(data as Playlist), song_count: 0 };
   }
 
@@ -787,6 +942,7 @@ export async function updatePlaylist(
       .maybeSingle();
 
     if (error) throw new Error(error.message);
+    if (data) safeRevalidateTag("playlists");
     return (data as Playlist | null) ?? null;
   }
 
@@ -806,6 +962,7 @@ export async function deletePlaylist(id: string): Promise<boolean> {
   if (supabase) {
     const { error } = await supabase.from("playlists").delete().eq("id", id);
     if (error) throw new Error(error.message);
+    safeRevalidateTag("playlists");
     return true;
   }
 
@@ -861,6 +1018,7 @@ export async function addSongToPlaylist(
     });
 
     if (error) throw new Error(error.message);
+    safeRevalidateTag("playlists");
     return { alreadyExists: false };
   }
 
@@ -966,6 +1124,7 @@ export async function removeSongFromPlaylist(
       .eq("playlist_id", playlistId)
       .eq("song_id", songId);
     if (error) throw new Error(error.message);
+    safeRevalidateTag("playlists");
     return true;
   }
 

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import nextConfig from "../../../../next.config";
 import {
   sanitizeSearchQuery,
   validateCifraClubUrl,
@@ -155,5 +156,24 @@ describe("HMAC Signed Admin Session Auth", () => {
     expect(
       verifySessionToken(token, now + 8 * 24 * 60 * 60 * 1000)
     ).toBe(false);
+  });
+});
+
+describe("Security Headers & CSP", () => {
+  it("allows Supabase HTTPS and Realtime WebSocket origins in CSP connect-src", async () => {
+    const headerRules = await nextConfig.headers?.();
+    const globalRule = headerRules?.find((r) => r.source === "/(.*)");
+    const csp = globalRule?.headers.find(
+      (h) => h.key.toLowerCase() === "content-security-policy"
+    )?.value;
+
+    expect(csp).toBeDefined();
+    const connectSrc = csp!
+      .split(";")
+      .map((d) => d.trim())
+      .find((d) => d.startsWith("connect-src "));
+
+    expect(connectSrc).toContain("https://*.supabase.co");
+    expect(connectSrc).toContain("wss://*.supabase.co");
   });
 });

@@ -35,6 +35,7 @@ export function SessionModal() {
     role,
     participants,
     isConnected,
+    connectionError,
     transportMode,
     sessionModalOpen,
     updateProfile,
@@ -266,6 +267,15 @@ export function SessionModal() {
           </div>
         ) : (
           <div className="space-y-4 pt-1">
+            {connectionError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-[11px] font-medium text-red-700 dark:text-red-300"
+              >
+                <strong>Erro de conexão:</strong> {connectionError}
+              </div>
+            )}
+
             {transportMode === "local" && (
               <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                 <strong>Modo Local (BroadcastChannel):</strong> sincronizando abas
@@ -321,8 +331,20 @@ export function SessionModal() {
                   <Users className="h-3.5 w-3.5" />
                   Músicos conectados ({participants.length || 1})
                 </span>
-                <span className={isConnected ? "text-emerald-500" : "text-amber-500"}>
-                  {isConnected ? "Online" : "Reconectando..."}
+                <span
+                  className={
+                    isConnected
+                      ? "text-emerald-500"
+                      : connectionError
+                        ? "text-red-500"
+                        : "text-amber-500"
+                  }
+                >
+                  {isConnected
+                    ? "Online"
+                    : connectionError
+                      ? "Offline"
+                      : "Reconectando..."}
                 </span>
               </div>
 

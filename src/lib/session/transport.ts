@@ -13,7 +13,7 @@ import { normalizeSessionCode } from "./sessionReducer";
 export type SessionTransportMode = "supabase" | "local";
 
 export interface SessionTransportCallbacks {
-  onStatusChange: (connected: boolean) => void;
+  onStatusChange: (connected: boolean, error?: string | null) => void;
   onPresenceChange: (participants: SessionParticipant[]) => void;
   onEvent: <E extends SessionEventName>(
     event: E,
@@ -50,6 +50,7 @@ class SupabaseRealtimeTransport implements SessionTransport {
   readonly mode: SessionTransportMode = "supabase";
   private channel: RealtimeChannel | null = null;
   private readonly code: string;
+  private closedByUser = false;
 
   constructor(code: string) {
     this.code = normalizeSessionCode(code);
@@ -59,9 +60,13 @@ class SupabaseRealtimeTransport implements SessionTransport {
     participant: SessionParticipant,
     callbacks: SessionTransportCallbacks
   ): Promise<void> {
+    this.closedByUser = false;
     const client = getSupabaseBrowserClient();
     if (!client) {
-      callbacks.onStatusChange(false);
+      callbacks.onStatusChange(
+        false,
+        "Não foi possível inicializar a conexão em tempo real."
+      );
       return;
     }
 
@@ -105,20 +110,26 @@ class SupabaseRealtimeTransport implements SessionTransport {
 
     await new Promise<void>((resolve) => {
       channel.subscribe(async (status) => {
+        if (this.closedByUser) {
+          resolve();
+          return;
+        }
         if (status === "SUBSCRIBED") {
-          callbacks.onStatusChange(true);
+          callbacks.onStatusChange(true, null);
           try {
             await channel.track(participant);
           } catch {
             // Presence track best effort
           }
           resolve();
-        } else if (
-          status === "CLOSED" ||
-          status === "CHANNEL_ERROR" ||
-          status === "TIMED_OUT"
-        ) {
-          callbacks.onStatusChange(false);
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          callbacks.onStatusChange(
+            false,
+            "Não foi possível conectar ao servidor em tempo real. Verifique sua conexão e tente novamente."
+          );
+          resolve();
+        } else if (status === "CLOSED") {
+          callbacks.onStatusChange(false, null);
           resolve();
         }
       });
@@ -151,6 +162,7 @@ class SupabaseRealtimeTransport implements SessionTransport {
   }
 
   async disconnect(): Promise<void> {
+    this.closedByUser = true;
     const channel = this.channel;
     this.channel = null;
     if (!channel) return;

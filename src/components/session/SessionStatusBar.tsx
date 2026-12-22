@@ -25,6 +25,8 @@ export function SessionStatusBar({
     session,
     role,
     participants,
+    isConnected,
+    connectionError,
     isSynced,
     keyChangeBanner,
     setIsSynced,
@@ -48,11 +50,23 @@ export function SessionStatusBar({
           <button
             type="button"
             onClick={openSessionModal}
-            className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-emerald-600/15 px-2 font-mono text-[11px] font-bold text-emerald-700 transition hover:bg-emerald-600/25 dark:text-emerald-300"
+            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 font-mono text-[11px] font-bold transition ${
+              isConnected
+                ? "bg-emerald-600/15 text-emerald-700 hover:bg-emerald-600/25 dark:text-emerald-300"
+                : connectionError
+                  ? "bg-red-500/15 text-red-700 hover:bg-red-500/25 dark:text-red-300"
+                  : "bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-300"
+            }`}
           >
-            <Radio className="h-3 w-3 animate-pulse" />
+            <Radio className={`h-3 w-3 ${isConnected ? "animate-pulse" : ""}`} />
             <span>{formatSessionCode(session.code)}</span>
-            <span className="opacity-75">· {participants.length || 1}</span>
+            <span className="opacity-75">
+              {isConnected
+                ? `· ${participants.length || 1}`
+                : connectionError
+                  ? "· Offline"
+                  : "· Reconectando"}
+            </span>
           </button>
 
           <button
