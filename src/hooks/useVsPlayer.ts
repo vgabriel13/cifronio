@@ -71,6 +71,7 @@ export interface VsPlayerState {
   setSwing: (swing: number) => void;
   setDefaultBeatsPerChord: (beats: 2 | 4) => void;
   setCompingInstrument: (inst: VsCompingInstrument) => void;
+  setVoiceGuideEnabled: (enabled: boolean) => void;
   updateChannelMix: (channel: VsChannelId, patch: Partial<VsChannelMix>) => void;
   setLoopSectionId: (sectionId: string | null) => void;
   setEditDurationsMode: (v: boolean) => void;
@@ -205,14 +206,19 @@ export function useVsPlayer({
 
   const ensureEngine = useCallback(() => {
     if (!engineRef.current) {
-      engineRef.current = new VsEngine(config, timeline, (nextState) => {
-        setPlayback(nextState);
-      });
+      engineRef.current = new VsEngine(
+        config,
+        timeline,
+        (nextState) => {
+          setPlayback(nextState);
+        },
+        song.id
+      );
       engineRef.current.setSemitones(semitones);
       engineRef.current.setLoopSection(loopSectionId);
     }
     return engineRef.current;
-  }, [config, timeline, semitones, loopSectionId]);
+  }, [config, timeline, semitones, loopSectionId, song.id]);
 
   const disableVs = useCallback(() => {
     setIsEnabled(false);
@@ -405,6 +411,13 @@ export function useVsPlayer({
     [updateConfig]
   );
 
+  const setVoiceGuideEnabled = useCallback(
+    (voiceGuideEnabled: boolean) => {
+      updateConfig((prev) => ({ ...prev, voiceGuideEnabled }));
+    },
+    [updateConfig]
+  );
+
   const updateChannelMix = useCallback(
     (channel: VsChannelId, patch: Partial<VsChannelMix>) => {
       updateConfig((prev) => ({
@@ -527,6 +540,7 @@ export function useVsPlayer({
     setSwing,
     setDefaultBeatsPerChord,
     setCompingInstrument,
+    setVoiceGuideEnabled,
     updateChannelMix,
     setLoopSectionId,
     setEditDurationsMode,

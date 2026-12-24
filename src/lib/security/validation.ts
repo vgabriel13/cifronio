@@ -367,5 +367,24 @@ export function validateVsConfig(raw: unknown): {
     config.mixer = mixer;
   }
 
+  if (obj.seed !== undefined) {
+    if (
+      typeof obj.seed !== "number" ||
+      !Number.isInteger(obj.seed) ||
+      obj.seed < 0 ||
+      obj.seed > 0xffffffff
+    ) {
+      return { ok: false, error: "Seed determinística inválida." };
+    }
+    config.seed = obj.seed;
+  }
+
+  if (obj.voiceGuideEnabled !== undefined) {
+    if (typeof obj.voiceGuideEnabled !== "boolean") {
+      return { ok: false, error: "Campo voiceGuideEnabled inválido." };
+    }
+    config.voiceGuideEnabled = obj.voiceGuideEnabled;
+  }
+
   return { ok: true, config };
 }

@@ -12,6 +12,7 @@ import {
   AlertCircle,
   Loader2,
   Hand,
+  Megaphone,
 } from "lucide-react";
 import type { VsPlayerState } from "@/hooks/useVsPlayer";
 import {
@@ -23,6 +24,7 @@ import {
   type VsTimeSignature,
 } from "@/lib/vs/types";
 import { VS_STYLES } from "@/lib/vs/styles";
+import { getGrooveTemplateForStyle } from "@/lib/vs/grooves";
 
 interface VsCustomizerDrawerProps {
   vs: VsPlayerState;
@@ -62,6 +64,8 @@ export function VsCustomizerDrawer({
     return vs.config.level >= 4;
   };
 
+  const activeGroove = getGrooveTemplateForStyle(vs.config.styleId);
+
   return (
     <div className="max-h-[55vh] overflow-y-auto border-t border-violet-500/30 bg-white/98 px-3 py-3 text-xs backdrop-blur-md dark:bg-zinc-950/98">
       <div className="mx-auto max-w-3xl space-y-3">
@@ -74,6 +78,7 @@ export function VsCustomizerDrawer({
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
               {vs.hasDbPreset ? "Pré-configuração carregada da música" : "Padrão inferido pelo gênero"}
               {vs.hasLocalOverride ? " · Ajustes locais ativos" : ""}
+              {activeGroove ? ` · Groove: ${activeGroove.label} (PPQ 480)` : " · PPQ 480"}
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -331,21 +336,39 @@ export function VsCustomizerDrawer({
           </div>
         </div>
 
-        {/* Actions: Edit chord durations + Admin save to DB */}
+        {/* Actions: Voice Guide + Edit chord durations + Admin save to DB */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={() => vs.setEditDurationsMode(!vs.editDurationsMode)}
-            aria-pressed={vs.editDurationsMode}
-            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-bold transition ${
-              vs.editDurationsMode
-                ? "bg-violet-600 text-white shadow-xs"
-                : "border border-zinc-300 bg-stone-50 text-zinc-700 hover:border-violet-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-            }`}
-          >
-            <Clock className="h-3.5 w-3.5" />
-            {vs.editDurationsMode ? "Editando tempos na cifra (ativo)" : "Editar tempos na cifra"}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                vs.setVoiceGuideEnabled(!(vs.config.voiceGuideEnabled ?? true))
+              }
+              aria-pressed={vs.config.voiceGuideEnabled ?? true}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-bold transition ${
+                (vs.config.voiceGuideEnabled ?? true)
+                  ? "bg-emerald-600 text-white shadow-xs"
+                  : "border border-zinc-300 bg-stone-50 text-zinc-700 hover:border-emerald-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              }`}
+            >
+              <Megaphone className="h-3.5 w-3.5" />
+              Voz Guia {(vs.config.voiceGuideEnabled ?? true) ? "On" : "Off"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => vs.setEditDurationsMode(!vs.editDurationsMode)}
+              aria-pressed={vs.editDurationsMode}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-bold transition ${
+                vs.editDurationsMode
+                  ? "bg-violet-600 text-white shadow-xs"
+                  : "border border-zinc-300 bg-stone-50 text-zinc-700 hover:border-violet-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              }`}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              {vs.editDurationsMode ? "Editando tempos (ativo)" : "Editar tempos"}
+            </button>
+          </div>
 
           {isAdminAuthenticated && (
             <button

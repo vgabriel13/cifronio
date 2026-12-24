@@ -709,6 +709,7 @@ export function getDefaultVsConfigForGenre(genre: string): SongVsConfig {
     chordDurationOverrides: {},
     compingInstrument: style.defaultCompingInstrument,
     mixer: cloneMixer(DEFAULT_MIXER),
+    voiceGuideEnabled: true,
   };
 }
 
@@ -772,6 +773,11 @@ function applyPreset(base: SongVsConfig, preset?: SongVsPreset | null): SongVsCo
       : { ...base.chordDurationOverrides },
     compingInstrument: preset.compingInstrument ?? base.compingInstrument,
     mixer,
+    seed: typeof preset.seed === "number" ? preset.seed : base.seed,
+    voiceGuideEnabled:
+      typeof preset.voiceGuideEnabled === "boolean"
+        ? preset.voiceGuideEnabled
+        : base.voiceGuideEnabled ?? true,
   };
 }
 
@@ -804,5 +810,7 @@ export function toSongVsPreset(config: SongVsConfig): SongVsPreset {
     chordDurationOverrides: { ...config.chordDurationOverrides },
     compingInstrument: config.compingInstrument,
     mixer: cloneMixer(config.mixer),
+    ...(typeof config.seed === "number" ? { seed: config.seed } : {}),
+    voiceGuideEnabled: config.voiceGuideEnabled ?? true,
   };
 }

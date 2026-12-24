@@ -14,6 +14,18 @@ import {
 import { computeNextVoicing } from "@/lib/vs/voiceLeading";
 import { humanizeNote } from "@/lib/vs/humanizer";
 import { findChordEventAtBeat } from "@/lib/vs/timelineBuilder";
+import { DEFAULT_PPQ, TemporalCore } from "@/lib/vs/core/temporalCore";
+import { createSeededRng, deriveSongSeed } from "@/lib/vs/core/prng";
+import { resolveChannelSemitones } from "@/lib/vs/core/busPolicy";
+import {
+  buildArrangementGraph,
+  buildVoiceGuideCues,
+  type VoiceGuideCue,
+} from "@/lib/vs/core/arrangementGraph";
+import { getGrooveTemplateForStyle } from "@/lib/vs/grooves";
+import type { CompingArticulation, DrumPieceId } from "@/lib/vs/grooves/types";
+import { RoundRobinDrumKit } from "@/lib/vs/audio/roundRobinKit";
+import { VoiceGuidePlayer } from "@/lib/vs/audio/voiceGuidePlayer";
 
 type ToneModule = typeof import("tone");
 
@@ -42,8 +54,6 @@ interface ChannelBus {
   volume: import("tone").Volume;
 }
 
-const EPS = 0.001;
-
 function matchesStep(targetBeats: number[], barBeat: number, tolerance = 0.02): boolean {
   for (let i = 0; i < targetBeats.length; i++) {
     if (Math.abs(targetBeats[i] - barBeat) <= tolerance) return true;
@@ -51,10 +61,18 @@ function matchesStep(targetBeats: number[], barBeat: number, tolerance = 0.02): 
   return false;
 }
 
+function inTickWindow(gridTick: number, windowStart: number, windowSize: number): boolean {
+  return gridTick >= windowStart && gridTick < windowStart + windowSize;
+}
+
 /**
- * Pure client-side procedural backing track engine powered by Tone.js.
- * Uses dynamic `import("tone")` so Next.js SSR never imports Web Audio modules.
- * All instruments are 100% synthesized (0 KB external audio samples).
+ * Procedural backing track engine powered by Tone.js (v2):
+ * - Integer-tick TemporalCore (PPQ = 480) with zero floating-point drift
+ * - Deterministic PRNG seeded per song
+ * - Safe bus transposition policy (percussion/click/guide locked to 0 semitones)
+ * - Groove templates with microtiming in ticks for Forró & Sertanejo
+ * - 4-variation round-robin drum & Brazilian percussion kit
+ * - ArrangementGraph + pt-BR Voice Guide cues ("Refrão em 1, 2, 3, 4", "Sobe meio tom")
  */
 export class VsEngine {
   private Tone: ToneModule | null = null;
@@ -66,30 +84,30 @@ export class VsEngine {
   private limiter: import("tone").Limiter | null = null;
   private buses: Partial<Record<VsChannelId, ChannelBus>> = {};
 
-  // Level 1: Metronome
+  // Level 1: Metronome (locked to tickOffset = 0)
   private clickHigh: import("tone").MembraneSynth | null = null;
   private clickLow: import("tone").MembraneSynth | null = null;
   private clickSub: import("tone").MembraneSynth | null = null;
 
-  // Level 2: Drums
-  private kick: import("tone").MembraneSynth | null = null;
-  private snare: import("tone").NoiseSynth | null = null;
-  private snareBody: import("tone").MembraneSynth | null = null;
-  private snareFilter: import("tone").Filter | null = null;
-  private rimshot: import("tone").MembraneSynth | null = null;
-  private hihatClosed: import("tone").MetalSynth | null = null;
-  private hihatOpen: import("tone").MetalSynth | null = null;
-  private crash: import("tone").MetalSynth | null = null;
+  // Level 2: Round-Robin Acoustic & Brazilian Percussion Kit
+  private drumKit: RoundRobinDrumKit | null = null;
 
   // Level 3: Bass + Pad
   private bassSynth: import("tone").MonoSynth | null = null;
   private padSynth: import("tone").PolySynth | null = null;
   private padFilter: import("tone").Filter | null = null;
 
-  // Level 4: Comping (Piano / Acoustic Guitar)
+  // Level 4: Comping (Piano / Acoustic Guitar / Accordion)
   private compingSynth: import("tone").PolySynth | null = null;
   private compingFilter: import("tone").Filter | null = null;
   private currentCompingInstrument: SongVsConfig["compingInstrument"] | null = null;
+
+  // Core v2 modules
+  private rng: () => number;
+  private seed: number;
+  private temporalCore: TemporalCore;
+  private voiceGuide = new VoiceGuidePlayer();
+  private guideCues: VoiceGuideCue[] = [];
 
   // Scheduling & runtime state
   private repeatEventId: number | null = null;
@@ -104,18 +122,53 @@ export class VsEngine {
   private lastChordSeqIndex = -1;
   private prevCompingVoicing: number[] | null = null;
   private prevPadVoicing: number[] | null = null;
-  private scheduledSubdivision: SongVsConfig["subdivision"] | null = null;
-
   private onStateChange: (state: VsPlaybackState) => void;
 
   constructor(
     initialConfig: SongVsConfig,
     initialTimeline: VsTimeline,
-    onStateChange: (state: VsPlaybackState) => void
+    onStateChange: (state: VsPlaybackState) => void,
+    songId = "cifronio-default"
   ) {
     this.config = initialConfig;
     this.timeline = initialTimeline;
     this.onStateChange = onStateChange;
+    this.seed =
+      typeof initialConfig.seed === "number"
+        ? initialConfig.seed
+        : deriveSongSeed(songId);
+    this.rng = createSeededRng(this.seed);
+    this.temporalCore = new TemporalCore(
+      [
+        {
+          tick: 0,
+          bpm: initialConfig.bpm,
+          timeSignature: [...initialConfig.timeSignature],
+        },
+      ],
+      DEFAULT_PPQ
+    );
+    this.voiceGuide.setEnabled(initialConfig.voiceGuideEnabled ?? true);
+    this.rebuildArrangementCues();
+  }
+
+  private rebuildTemporalCore(): void {
+    this.temporalCore = new TemporalCore(
+      [
+        {
+          tick: 0,
+          bpm: Math.max(40, Math.min(220, this.config.bpm)),
+          timeSignature: [...this.config.timeSignature],
+        },
+      ],
+      DEFAULT_PPQ
+    );
+  }
+
+  private rebuildArrangementCues(): void {
+    const nodes = buildArrangementGraph(this.timeline, DEFAULT_PPQ);
+    const ticksPerBar = this.temporalCore.segments[0]?.ticksPerBar ?? DEFAULT_PPQ * 4;
+    this.guideCues = buildVoiceGuideCues(nodes, ticksPerBar, 1);
   }
 
   public async init(): Promise<void> {
@@ -156,7 +209,7 @@ export class VsEngine {
         this.buses[ch] = { gain, volume };
       }
 
-      // Level 1: Metronome (accented beat 1, regular beats, clear subdivisions)
+      // Level 1: Metronome (crisp, strictly locked on grid tick 0)
       this.clickHigh = new Tone.MembraneSynth({
         pitchDecay: 0.008,
         octaves: 2,
@@ -175,67 +228,14 @@ export class VsEngine {
         envelope: { attack: 0.001, decay: 0.04, sustain: 0, release: 0.02 },
       }).connect(this.buses.metronome!.volume);
 
-      // Level 2: Synthesized Drum Kit (tuned for clarity on mobile & laptop speakers)
-      this.kick = new Tone.MembraneSynth({
-        pitchDecay: 0.045,
-        octaves: 5,
-        oscillator: { type: "sine" },
-        envelope: { attack: 0.001, decay: 0.3, sustain: 0.01, release: 0.14 },
-      }).connect(this.buses.drums!.volume);
+      // Level 2: Deterministic 4-variation round-robin drum & Brazilian percussion kit
+      this.drumKit = new RoundRobinDrumKit(
+        Tone,
+        this.buses.drums!.volume,
+        this.rng
+      );
 
-      this.snareFilter = new Tone.Filter({
-        type: "highpass",
-        frequency: 850,
-        Q: 0.6,
-      }).connect(this.buses.drums!.volume);
-
-      this.snare = new Tone.NoiseSynth({
-        noise: { type: "white" },
-        envelope: { attack: 0.001, decay: 0.15, sustain: 0, release: 0.07 },
-      }).connect(this.snareFilter);
-
-      this.snareBody = new Tone.MembraneSynth({
-        pitchDecay: 0.02,
-        octaves: 2,
-        oscillator: { type: "triangle" },
-        envelope: { attack: 0.001, decay: 0.11, sustain: 0, release: 0.05 },
-      }).connect(this.buses.drums!.volume);
-
-      this.rimshot = new Tone.MembraneSynth({
-        pitchDecay: 0.012,
-        octaves: 2.2,
-        oscillator: { type: "triangle" },
-        envelope: { attack: 0.001, decay: 0.055, sustain: 0, release: 0.025 },
-      }).connect(this.buses.drums!.volume);
-
-      this.hihatClosed = new Tone.MetalSynth({
-        envelope: { attack: 0.001, decay: 0.05, release: 0.015 },
-        harmonicity: 5.1,
-        modulationIndex: 32,
-        resonance: 4200,
-        octaves: 1.4,
-      }).connect(this.buses.drums!.volume);
-      this.hihatClosed.frequency.value = 320;
-
-      this.hihatOpen = new Tone.MetalSynth({
-        envelope: { attack: 0.001, decay: 0.25, release: 0.09 },
-        harmonicity: 5.1,
-        modulationIndex: 32,
-        resonance: 3800,
-        octaves: 1.4,
-      }).connect(this.buses.drums!.volume);
-      this.hihatOpen.frequency.value = 280;
-
-      this.crash = new Tone.MetalSynth({
-        envelope: { attack: 0.002, decay: 0.95, release: 0.35 },
-        harmonicity: 5.4,
-        modulationIndex: 28,
-        resonance: 3200,
-        octaves: 1.6,
-      }).connect(this.buses.drums!.volume);
-      this.crash.frequency.value = 240;
-
-      // Level 3: Bass (sawtooth with warm lowpass for audible mid harmonics on small speakers) + Pad
+      // Level 3: Bass (sawtooth with warm lowpass for small speakers) + Pad
       this.bassSynth = new Tone.MonoSynth({
         oscillator: { type: "sawtooth" },
         filter: { Q: 1.6, type: "lowpass", rolloff: -12 },
@@ -262,7 +262,7 @@ export class VsEngine {
       }).connect(this.padFilter);
       this.padSynth.maxPolyphony = 6;
 
-      // Level 4: Comping Synth
+      // Level 4: Comping Synth (Piano / Acoustic Guitar / Accordion)
       this.compingFilter = new Tone.Filter({
         type: "lowpass",
         frequency: 3200,
@@ -271,7 +271,7 @@ export class VsEngine {
 
       this.compingSynth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: "triangle" },
-        envelope: { attack: 0.008, decay: 0.35, sustain: 0.2, release: 0.45 },
+        envelope: { attack: 0.008, decay: 0.45, sustain: 0.28, release: 0.55 },
       }).connect(this.compingFilter);
       this.compingSynth.maxPolyphony = 6;
       this.applyCompingInstrument(this.config.compingInstrument);
@@ -341,6 +341,9 @@ export class VsEngine {
   public setConfig(config: SongVsConfig): void {
     const prevSubdivision = this.config.subdivision;
     this.config = config;
+    this.voiceGuide.setEnabled(config.voiceGuideEnabled ?? true);
+    this.rebuildTemporalCore();
+    this.rebuildArrangementCues();
     if (!this.initialized) return;
 
     this.applyTransportParams();
@@ -354,18 +357,24 @@ export class VsEngine {
 
   public setBpm(bpm: number): void {
     this.config = { ...this.config, bpm };
+    this.rebuildTemporalCore();
     if (!this.Tone || !this.initialized) return;
     this.Tone.getTransport().bpm.rampTo(Math.max(40, Math.min(220, bpm)), 0.05);
   }
 
   public setSemitones(semitones: number): void {
+    const delta = semitones - this.semitones;
     this.semitones = semitones;
     // Force pad refresh on next chord boundary without interrupting playback
     this.lastChordSeqIndex = -1;
+    if (this.isPlaying && delta !== 0) {
+      this.voiceGuide.announceKeyChange(delta);
+    }
   }
 
   public setTimeline(timeline: VsTimeline): void {
     this.timeline = timeline;
+    this.rebuildArrangementCues();
   }
 
   public setLoopSection(sectionId: string | null): void {
@@ -403,7 +412,6 @@ export class VsEngine {
 
     const subdivision = this.config.subdivision;
     const interval = subdivision === "triplet" ? "8t" : "16n";
-    this.scheduledSubdivision = subdivision;
 
     this.repeatEventId = transport.scheduleRepeat((time) => {
       this.onTick(time);
@@ -426,6 +434,56 @@ export class VsEngine {
     }, time);
   }
 
+  private triggerCompingWithArticulation(
+    voicing: number[],
+    articulation: CompingArticulation,
+    durationSec: number,
+    baseVelocity: number,
+    energy: number,
+    time: number
+  ): void {
+    if (!this.compingSynth || !this.Tone || voicing.length === 0) return;
+
+    let dur = durationSec;
+    let velScale = 0.85;
+    let strumStepSec = this.config.compingInstrument === "acoustic_guitar" ? 0.014 : 0;
+    let order = voicing;
+
+    switch (articulation) {
+      case "staccato":
+        dur = Math.min(durationSec, 0.16);
+        velScale = 0.92;
+        strumStepSec = 0.008;
+        break;
+      case "up_muted":
+        dur = Math.min(durationSec, 0.09);
+        velScale = 0.62;
+        order = [...voicing].reverse();
+        strumStepSec = 0.01;
+        break;
+      case "down_accent":
+        velScale = 0.96;
+        strumStepSec = 0.012;
+        break;
+      case "down_full":
+        velScale = 0.9;
+        strumStepSec = 0.016;
+        break;
+      case "sustain":
+        dur = Math.max(durationSec, 0.4);
+        velScale = 0.78;
+        strumStepSec = 0;
+        break;
+    }
+
+    order.forEach((midi, idx) => {
+      const freq = this.Tone!.Frequency(midi, "midi").toFrequency();
+      const h = humanizeNote(baseVelocity * velScale, energy, 0.004, this.rng);
+      const noteTime = time + idx * strumStepSec + Math.max(0, h.timingOffsetSec);
+      this.compingSynth?.triggerAttackRelease(freq, Math.max(0.05, dur), noteTime, h.velocity);
+    });
+  }
+
   private onTick(time: number): void {
     if (!this.Tone || !this.isPlaying) return;
 
@@ -433,8 +491,9 @@ export class VsEngine {
     const beatsPerBar = this.getBeatsPerBar();
     const stepDurationSec = 60 / Math.max(40, this.config.bpm) / stepsPerBeat;
     const beatDurationSec = 60 / Math.max(40, this.config.bpm);
+    const stepTicks = Math.round(DEFAULT_PPQ / stepsPerBeat);
 
-    // 1. Handle Count-In phase before music starts
+    // 1. Count-In phase (always strictly on grid tick 0)
     if (this.isCountingIn) {
       const totalCountInBeats = this.config.countInBars * beatsPerBar;
       const totalCountInSteps = totalCountInBeats * stepsPerBeat;
@@ -466,7 +525,7 @@ export class VsEngine {
       this.countInStepCursor = 0;
     }
 
-    // 2. Main Timeline Loop
+    // 2. Main Integer-Tick Timeline Loop
     const { startBeat, endBeat } = this.getLoopBounds();
     const loopLengthBeats = Math.max(beatsPerBar, endBeat - startBeat);
     const totalLoopSteps = Math.max(1, Math.round(loopLengthBeats * stepsPerBeat));
@@ -474,21 +533,28 @@ export class VsEngine {
     const wrappedStep = this.stepCursor % totalLoopSteps;
     const relativeBeat = wrappedStep / stepsPerBeat;
     const absBeat = startBeat + relativeBeat;
+    const absTick = Math.round(absBeat * DEFAULT_PPQ);
     const barIndex = Math.floor(absBeat / beatsPerBar);
     const barBeat = absBeat % beatsPerBar;
     const stepInBeat = wrappedStep % stepsPerBeat;
     const isWholeBeat = stepInBeat === 0;
 
-    // Normalize style pattern beat to 4-beat style grid when in 2/4, 3/4, or 6/8
-    const style = getStyleById(this.config.styleId);
-    const isFillBar =
-      (barIndex + 1) % 4 === 0 || this.isTransitionToHigherEnergy(barIndex, beatsPerBar);
-    const drumPattern = isFillBar ? style.patterns.fill : style.patterns.drums;
-
     const event = findChordEventAtBeat(this.timeline, absBeat);
     const energy = event?.energy ?? 0.6;
 
-    // Level 1: Metronome Click & Subdivisions
+    // Voice Guide announcements (triggered 1 bar before transition)
+    if (this.config.voiceGuideEnabled !== false && isWholeBeat && !this.loopSectionId) {
+      const cue = this.guideCues.find(
+        (c) => Math.abs(c.triggerTick - absTick) < Math.max(10, stepTicks / 2)
+      );
+      if (cue) {
+        this.Tone.getDraw().schedule(() => {
+          this.voiceGuide.speak(cue.text, `${cue.targetSectionId}:${barIndex}`);
+        }, time);
+      }
+    }
+
+    // Level 1: Metronome Click & Subdivisions (NEVER microtimed — always 0 tickOffset)
     try {
       if (isWholeBeat) {
         const beatInBar = Math.floor(barBeat);
@@ -514,119 +580,192 @@ export class VsEngine {
       console.error("[VsEngine] Metronome tick error:", err);
     }
 
-    // Only trigger style instruments on 16th-aligned beats (or whole beats in triplet mode)
-    const patternBeat =
-      this.config.subdivision === "triplet"
-        ? isWholeBeat
-          ? barBeat
-          : -1
-        : barBeat;
+    const isFillBar =
+      (barIndex + 1) % 4 === 0 || this.isTransitionToHigherEnergy(barIndex, beatsPerBar);
 
-    if (patternBeat >= 0) {
-      const isSectionStart =
-        event && Math.abs(event.startBeat - absBeat) < 0.03 && barBeat < 0.03;
+    const groove = getGrooveTemplateForStyle(this.config.styleId);
+    const bassSemitones = resolveChannelSemitones("bass", this.semitones);
+    const padSemitones = resolveChannelSemitones("pad", this.semitones);
+    const compSemitones = resolveChannelSemitones("comping", this.semitones);
 
-      // Level 2: Drums
-      if (this.config.level >= 2) {
+    if (groove && this.config.subdivision !== "triplet") {
+      // === GROOVE TEMPLATE PATH (PPQ = 480 with authentic Brazilian microtiming!) ===
+      const barTick = absTick % groove.ticksPerBar;
+
+      // Level 2: Drums & Brazilian Percussion (locked to 0 semitones via busPolicy)
+      if (this.config.level >= 2 && this.drumKit) {
         try {
-          if (matchesStep(drumPattern.kick, patternBeat)) {
-            const h = humanizeNote(0.95, energy, 0.004);
-            this.kick?.triggerAttackRelease("A1", "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-          }
-          if (matchesStep(drumPattern.snare, patternBeat)) {
-            const h = humanizeNote(0.9, energy, 0.006);
-            const t = time + Math.max(0, h.timingOffsetSec);
-            this.snare?.triggerAttackRelease("16n", t, h.velocity);
-            this.snareBody?.triggerAttackRelease("D3", "16n", t, Math.min(1, h.velocity * 0.85));
-          }
-          if (matchesStep(drumPattern.rimshot, patternBeat)) {
-            const h = humanizeNote(0.78, energy, 0.005);
-            this.rimshot?.triggerAttackRelease("A4", "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-          }
-          if (drumPattern.hihatOpen && matchesStep(drumPattern.hihatOpen, patternBeat)) {
-            const h = humanizeNote(0.7, energy, 0.005);
-            this.hihatOpen?.triggerAttackRelease(280, "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-          } else if (matchesStep(drumPattern.hihat, patternBeat)) {
-            const accent = isWholeBeat ? 0.8 : 0.55;
-            const h = humanizeNote(accent, energy, 0.005);
-            this.hihatClosed?.triggerAttackRelease(320, "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-          }
-          if (
-            drumPattern.crash &&
-            (isSectionStart || (barIndex === 0 && patternBeat < 0.02)) &&
-            energy >= 0.78 &&
-            matchesStep(drumPattern.crash, patternBeat)
-          ) {
-            this.crash?.triggerAttackRelease(240, "2n", time, 0.6);
+          const drumEvents = isFillBar ? groove.drumsFill : groove.drumsPerc;
+          for (const ev of drumEvents) {
+            if (ev.minEnergy !== undefined && energy < ev.minEnergy) continue;
+            if (!inTickWindow(ev.gridTick, barTick, stepTicks)) continue;
+            const offsetSec = this.temporalCore.tickOffsetToSeconds(ev.tickOffset, absTick);
+            const h = humanizeNote(ev.velocity, energy, 0.002, this.rng);
+            this.drumKit.trigger(ev.piece, time + Math.max(0, offsetSec + h.timingOffsetSec), h.velocity);
           }
         } catch (err) {
-          console.error("[VsEngine] Drum tick error:", err);
+          console.error("[VsEngine] Groove drum tick error:", err);
         }
       }
 
-      // Resolve current & next chord notes for Levels 3 and 4
+      // Level 3 & 4: Harmony (transposed safely via busPolicy)
       if (this.config.level >= 3 && event) {
         try {
-          const resolved = resolveChordNotes(event.symbol, this.semitones);
-          if (resolved) {
-            const nextEv = this.timeline.events[event.seqIndex + 1];
-            const nextResolved: ResolvedChordNotes | null = nextEv
-              ? resolveChordNotes(nextEv.symbol, this.semitones)
-              : null;
+          const bassResolved = resolveChordNotes(event.symbol, bassSemitones);
+          const padResolved = resolveChordNotes(event.symbol, padSemitones);
+          const compResolved = resolveChordNotes(event.symbol, compSemitones);
+          const nextEv = this.timeline.events[event.seqIndex + 1];
+          const nextBassResolved: ResolvedChordNotes | null = nextEv
+            ? resolveChordNotes(nextEv.symbol, bassSemitones)
+            : null;
 
-            // Pad: sustains smoothly on chord change
-            if (event.seqIndex !== this.lastChordSeqIndex) {
-              this.lastChordSeqIndex = event.seqIndex;
-              this.triggerPadChord(resolved, event.durationBeats * beatDurationSec, energy, time);
-            }
+          if (padResolved && event.seqIndex !== this.lastChordSeqIndex) {
+            this.lastChordSeqIndex = event.seqIndex;
+            this.triggerPadChord(padResolved, event.durationBeats * beatDurationSec, energy, time);
+          }
 
-            // Bass: follows style pattern degrees
-            const bassHit = style.patterns.bass.find(
-              (b) => Math.abs(b.beat - patternBeat) <= 0.02
-            );
-            if (bassHit) {
-              const midi = resolveBassDegreeMidi(resolved, bassHit.degree, nextResolved);
+          if (bassResolved) {
+            for (const b of groove.bass) {
+              if (!inTickWindow(b.gridTick, barTick, stepTicks)) continue;
+              const midi = resolveBassDegreeMidi(bassResolved, b.degree, nextBassResolved);
               const freq = this.Tone.Frequency(midi, "midi").toFrequency();
-              const dur = Math.max(stepDurationSec, bassHit.duration * beatDurationSec * 0.92);
-              const h = humanizeNote(bassHit.velocity, energy, 0.005);
+              const dur = Math.max(stepDurationSec, (b.durationTicks / DEFAULT_PPQ) * beatDurationSec);
+              const offsetSec = this.temporalCore.tickOffsetToSeconds(b.tickOffset, absTick);
+              const h = humanizeNote(b.velocity, energy, 0.002, this.rng);
               this.bassSynth?.triggerAttackRelease(
                 freq,
                 dur,
-                time + Math.max(0, h.timingOffsetSec),
+                time + Math.max(0, offsetSec + h.timingOffsetSec),
                 h.velocity
               );
             }
+          }
 
-            // Level 4: Comping with voice leading & micro-strumming
-            if (this.config.level >= 4) {
+          if (this.config.level >= 4 && compResolved) {
+            for (const c of groove.comping) {
+              if (!inTickWindow(c.gridTick, barTick, stepTicks)) continue;
+              const voicing = computeNextVoicing(
+                compResolved.pitchClasses,
+                c.voicing,
+                this.prevCompingVoicing
+              );
+              this.prevCompingVoicing = voicing;
+              const dur = Math.max(0.06, (c.durationTicks / DEFAULT_PPQ) * beatDurationSec);
+              const offsetSec = this.temporalCore.tickOffsetToSeconds(c.tickOffset, absTick);
+              this.triggerCompingWithArticulation(
+                voicing,
+                c.articulation,
+                dur,
+                c.velocity,
+                energy,
+                time + Math.max(0, offsetSec)
+              );
+            }
+          }
+        } catch (err) {
+          console.error("[VsEngine] Groove harmony tick error:", err);
+        }
+      }
+    } else {
+      // === CLASSIC STYLE FALLBACK PATH (still uses RoundRobinDrumKit + seeded RNG + busPolicy!) ===
+      const style = getStyleById(this.config.styleId);
+      const drumPattern = isFillBar ? style.patterns.fill : style.patterns.drums;
+      const patternBeat =
+        this.config.subdivision === "triplet"
+          ? isWholeBeat
+            ? barBeat
+            : -1
+          : barBeat;
+
+      if (patternBeat >= 0) {
+        const isSectionStart =
+          event && Math.abs(event.startBeat - absBeat) < 0.03 && barBeat < 0.03;
+
+        if (this.config.level >= 2 && this.drumKit) {
+          try {
+            const fireDrum = (piece: DrumPieceId, vel: number, jitter = 0.005) => {
+              const h = humanizeNote(vel, energy, jitter, this.rng);
+              this.drumKit?.trigger(piece, time + Math.max(0, h.timingOffsetSec), h.velocity);
+            };
+            if (matchesStep(drumPattern.kick, patternBeat)) fireDrum("kick_acoustic", 0.95, 0.004);
+            if (matchesStep(drumPattern.snare, patternBeat)) fireDrum("snare_acoustic", 0.9, 0.006);
+            if (matchesStep(drumPattern.rimshot, patternBeat)) fireDrum("rimshot", 0.78, 0.005);
+            if (drumPattern.hihatOpen && matchesStep(drumPattern.hihatOpen, patternBeat)) {
+              fireDrum("hihat_open", 0.7, 0.005);
+            } else if (matchesStep(drumPattern.hihat, patternBeat)) {
+              fireDrum("hihat_closed", isWholeBeat ? 0.8 : 0.55, 0.005);
+            }
+            if (
+              drumPattern.crash &&
+              (isSectionStart || (barIndex === 0 && patternBeat < 0.02)) &&
+              energy >= 0.78 &&
+              matchesStep(drumPattern.crash, patternBeat)
+            ) {
+              fireDrum("crash", 0.6, 0.002);
+            }
+          } catch (err) {
+            console.error("[VsEngine] Drum tick error:", err);
+          }
+        }
+
+        if (this.config.level >= 3 && event) {
+          try {
+            const bassResolved = resolveChordNotes(event.symbol, bassSemitones);
+            const padResolved = resolveChordNotes(event.symbol, padSemitones);
+            const compResolved = resolveChordNotes(event.symbol, compSemitones);
+            const nextEv = this.timeline.events[event.seqIndex + 1];
+            const nextBassResolved: ResolvedChordNotes | null = nextEv
+              ? resolveChordNotes(nextEv.symbol, bassSemitones)
+              : null;
+
+            if (padResolved && event.seqIndex !== this.lastChordSeqIndex) {
+              this.lastChordSeqIndex = event.seqIndex;
+              this.triggerPadChord(padResolved, event.durationBeats * beatDurationSec, energy, time);
+            }
+
+            if (bassResolved) {
+              const bassHit = style.patterns.bass.find(
+                (b) => Math.abs(b.beat - patternBeat) <= 0.02
+              );
+              if (bassHit) {
+                const midi = resolveBassDegreeMidi(bassResolved, bassHit.degree, nextBassResolved);
+                const freq = this.Tone.Frequency(midi, "midi").toFrequency();
+                const dur = Math.max(stepDurationSec, bassHit.duration * beatDurationSec * 0.92);
+                const h = humanizeNote(bassHit.velocity, energy, 0.005, this.rng);
+                this.bassSynth?.triggerAttackRelease(
+                  freq,
+                  dur,
+                  time + Math.max(0, h.timingOffsetSec),
+                  h.velocity
+                );
+              }
+            }
+
+            if (this.config.level >= 4 && compResolved) {
               const compHit = style.patterns.comping.find(
                 (c) => Math.abs(c.beat - patternBeat) <= 0.02
               );
               if (compHit) {
                 const voicing = computeNextVoicing(
-                  resolved.pitchClasses,
+                  compResolved.pitchClasses,
                   compHit.voicing,
                   this.prevCompingVoicing
                 );
                 this.prevCompingVoicing = voicing;
-
                 const dur = Math.max(0.08, compHit.duration * beatDurationSec * 0.9);
-                const isStrum =
-                  this.config.compingInstrument === "acoustic_guitar" ||
-                  compHit.voicing === "STRUM";
-                const strumStepSec = isStrum ? 0.014 : 0;
-
-                voicing.forEach((midi, idx) => {
-                  const freq = this.Tone!.Frequency(midi, "midi").toFrequency();
-                  const h = humanizeNote(compHit.velocity * 0.85, energy, 0.004);
-                  const noteTime = time + idx * strumStepSec + Math.max(0, h.timingOffsetSec);
-                  this.compingSynth?.triggerAttackRelease(freq, dur, noteTime, h.velocity);
-                });
+                this.triggerCompingWithArticulation(
+                  voicing,
+                  compHit.voicing === "STRUM" ? "down_full" : "sustain",
+                  dur,
+                  compHit.velocity,
+                  energy,
+                  time
+                );
               }
             }
+          } catch (err) {
+            console.error("[VsEngine] Harmony tick error:", err);
           }
-        } catch (err) {
-          console.error("[VsEngine] Harmony tick error:", err);
         }
       }
     }
@@ -657,7 +796,6 @@ export class VsEngine {
     );
     this.prevPadVoicing = voicing;
 
-    // Release previous chord softly to avoid voice piling on mobile
     this.padSynth.releaseAll(time);
 
     const freqs = voicing.map((m) => this.Tone!.Frequency(m, "midi").toFrequency());
@@ -687,6 +825,7 @@ export class VsEngine {
     this.isCountingIn = shouldCountIn;
     this.countInStepCursor = 0;
     this.lastChordSeqIndex = -1;
+    this.voiceGuide.reset();
 
     this.rescheduleLoop();
     const transport = this.Tone.getTransport();
@@ -699,6 +838,7 @@ export class VsEngine {
     if (!this.Tone) return;
     this.isPlaying = false;
     this.isCountingIn = false;
+    this.voiceGuide.cancel();
     this.Tone.getTransport().pause();
     this.padSynth?.releaseAll();
     this.compingSynth?.releaseAll();
@@ -723,6 +863,8 @@ export class VsEngine {
     this.lastChordSeqIndex = -1;
     this.prevCompingVoicing = null;
     this.prevPadVoicing = null;
+    this.rng = createSeededRng(this.seed);
+    this.voiceGuide.reset();
 
     const transport = this.Tone.getTransport();
     transport.stop();
@@ -752,6 +894,7 @@ export class VsEngine {
     this.stepCursor = Math.round(relativeBeat * this.getStepsPerBeat());
     this.isCountingIn = false;
     this.lastChordSeqIndex = -1;
+    this.voiceGuide.reset();
 
     if (!keepPlaying && !this.isPlaying) {
       this.onStateChange({
@@ -772,18 +915,14 @@ export class VsEngine {
       // Ignore teardown errors
     }
 
+    this.voiceGuide.cancel();
+    this.drumKit?.dispose();
+    this.drumKit = null;
+
     const disposables = [
       this.clickHigh,
       this.clickLow,
       this.clickSub,
-      this.kick,
-      this.snare,
-      this.snareBody,
-      this.snareFilter,
-      this.rimshot,
-      this.hihatClosed,
-      this.hihatOpen,
-      this.crash,
       this.bassSynth,
       this.padSynth,
       this.padFilter,

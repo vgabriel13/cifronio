@@ -2,6 +2,12 @@ export type VsAssistanceLevel = 1 | 2 | 3 | 4;
 
 export type VsChannelId = "metronome" | "drums" | "bass" | "pad" | "comping";
 
+export type VsBusType =
+  | "percussao_sem_tom"
+  | "harmonia_midi"
+  | "audio_melodico"
+  | "click_guia";
+
 export type VsSubdivision = "quarter" | "eighth" | "triplet";
 
 export type VsCompingInstrument = "piano" | "acoustic_guitar";
@@ -26,6 +32,8 @@ export interface SongVsConfig {
   chordDurationOverrides: Record<number, number>;
   compingInstrument: VsCompingInstrument;
   mixer: Record<VsChannelId, VsChannelMix>;
+  seed?: number;
+  voiceGuideEnabled?: boolean;
 }
 
 /**
@@ -44,6 +52,8 @@ export interface SongVsPreset {
   chordDurationOverrides?: Record<number, number>;
   compingInstrument?: VsCompingInstrument;
   mixer?: Partial<Record<VsChannelId, Partial<VsChannelMix>>>;
+  seed?: number;
+  voiceGuideEnabled?: boolean;
 }
 
 export type BassDegree =
