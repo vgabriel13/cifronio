@@ -6,13 +6,14 @@
  * `(genre + bpm)` to the best-fitting Brazilian/international substyle.
  *
  * Flags:
- *   --dry-run        Preview changes without writing to the database
- *   --limit=N        Max number of songs to process (default: 50)
- *   --force          Overwrite songs that already have `vs_config`
- *   --genre="Samba"  Filter by a specific genre
+ *   --dry-run          Preview changes without writing to the database
+ *   --limit=N          Max number of songs to process (default: 50, max: 2000)
+ *   --concurrency=N    Parallel workers (default: 4, max: 6)
+ *   --force            Overwrite songs that already have `vs_config`
+ *   --genre="Samba"    Filter by a specific genre
  *
  * Example:
- *   npm run enrich:vs -- --dry-run --limit=10
+ *   npm run enrich:vs -- --limit=1000 --concurrency=4
  */
 
 import fs from "fs";
@@ -25,6 +26,7 @@ import type { Song } from "@/lib/types";
 interface CliOptions {
   dryRun: boolean;
   limit: number;
+  concurrency: number;
   force: boolean;
   genre: string | null;
 }
@@ -35,6 +37,12 @@ interface SongRow {
   artist: string;
   genre: string;
   vs_config: unknown;
+}
+
+interface DeezerApiPayload {
+  error?: { code?: number; message?: string };
+  data?: Array<{ id?: number; title?: string }>;
+  bpm?: number;
 }
 
 function loadEnvLocal(): void {
@@ -61,6 +69,7 @@ function loadEnvLocal(): void {
 function parseCliArgs(argv: string[]): CliOptions {
   let dryRun = false;
   let limit = 50;
+  let concurrency = 4;
   let force = false;
   let genre: string | null = null;
 
@@ -74,13 +83,18 @@ function parseCliArgs(argv: string[]): CliOptions {
       if (Number.isFinite(parsed) && parsed > 0) {
         limit = Math.min(2000, Math.floor(parsed));
       }
+    } else if (arg.startsWith("--concurrency=")) {
+      const parsed = Number(arg.slice("--concurrency=".length));
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        concurrency = Math.min(6, Math.floor(parsed));
+      }
     } else if (arg.startsWith("--genre=")) {
       const g = arg.slice("--genre=".length).trim().replace(/^["']|["']$/g, "");
       if (g) genre = g;
     }
   }
 
-  return { dryRun, limit, force, genre };
+  return { dryRun, limit, concurrency, force, genre };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -91,43 +105,77 @@ function sanitizeQueryPart(text: string): string {
   return text.replace(/["']/g, " ").replace(/\s+/g, " ").trim();
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 6000): Promise<T | null> {
+async function fetchDeezerJson(
+  url: string,
+  timeoutMs = 6000,
+  retried = false
+): Promise<{ data: DeezerApiPayload | null; quotaHit: boolean }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { "User-Agent": "Cifronio-VS-Enricher/1.0" },
+      headers: { "User-Agent": "Cifronio-VS-Enricher/1.1" },
     });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
+    if (!res.ok) return { data: null, quotaHit: false };
+    const json = (await res.json()) as DeezerApiPayload;
+    if (json?.error?.code === 4) {
+      if (!retried) {
+        await sleep(1500);
+        return fetchDeezerJson(url, timeoutMs, true);
+      }
+      return { data: null, quotaHit: true };
+    }
+    return { data: json, quotaHit: false };
   } catch {
-    return null;
+    return { data: null, quotaHit: false };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function lookupDeezerBpm(artist: string, title: string): Promise<number | null> {
+async function lookupDeezerBpm(
+  artist: string,
+  title: string
+): Promise<{ bpm: number | null; quotaHit: boolean }> {
   const cleanArtist = sanitizeQueryPart(artist);
   const cleanTitle = sanitizeQueryPart(title);
-  if (!cleanArtist && !cleanTitle) return null;
+  if (!cleanArtist && !cleanTitle) return { bpm: null, quotaHit: false };
 
   const q = encodeURIComponent(`artist:"${cleanArtist}" track:"${cleanTitle}"`);
-  const search = await fetchJsonWithTimeout<{
-    data?: Array<{ id?: number; title?: string }>;
-  }>(`https://api.deezer.com/search?q=${q}&limit=3`);
+  const search = await fetchDeezerJson(`https://api.deezer.com/search?q=${q}&limit=3`);
+  if (search.quotaHit) return { bpm: null, quotaHit: true };
 
-  const firstId = search?.data?.[0]?.id;
-  if (!firstId) return null;
+  const firstId = search.data?.data?.[0]?.id;
+  if (!firstId) return { bpm: null, quotaHit: false };
 
-  const track = await fetchJsonWithTimeout<{ bpm?: number }>(
-    `https://api.deezer.com/track/${firstId}`
-  );
-  if (!track || typeof track.bpm !== "number" || track.bpm <= 0) {
-    return null;
-  }
-  return track.bpm;
+  const track = await fetchDeezerJson(`https://api.deezer.com/track/${firstId}`);
+  if (track.quotaHit) return { bpm: null, quotaHit: true };
+
+  const bpm =
+    track.data && typeof track.data.bpm === "number" && track.data.bpm > 0
+      ? track.data.bpm
+      : null;
+
+  return { bpm, quotaHit: false };
+}
+
+async function runPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const count = Math.max(1, Math.min(concurrency, items.length));
+  const workers = Array.from({ length: count }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      await worker(items[idx], idx);
+      await sleep(120);
+    }
+  });
+  await Promise.all(workers);
 }
 
 async function run(): Promise<void> {
@@ -140,7 +188,7 @@ async function run(): Promise<void> {
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
   console.log(
-    `[enrich:vs] Iniciando (dryRun=${opts.dryRun}, limit=${opts.limit}, force=${opts.force}, genre=${opts.genre ?? "Todos"})`
+    `[enrich:vs] Iniciando (dryRun=${opts.dryRun}, limit=${opts.limit}, concurrency=${opts.concurrency}, force=${opts.force}, genre=${opts.genre ?? "Todos"})`
   );
 
   if (supabaseUrl && serviceKey) {
@@ -173,25 +221,30 @@ async function run(): Promise<void> {
     const rows = (data ?? []) as SongRow[];
     console.log(`[enrich:vs] Encontradas ${rows.length} música(s) no Supabase.`);
 
+    if (rows.length === 0) {
+      console.log("[enrich:vs] Nenhuma música pendente.");
+      return;
+    }
+
+    let processed = 0;
     let updated = 0;
     let bpmFound = 0;
+    let quotaHits = 0;
+    let writeErrors = 0;
+    const verbose = rows.length <= 20;
 
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const rawBpm = await lookupDeezerBpm(row.artist, row.title);
+    await runPool(rows, opts.concurrency, async (row, idx) => {
+      const { bpm: rawBpm, quotaHit } = await lookupDeezerBpm(row.artist, row.title);
+      if (quotaHit) quotaHits += 1;
       if (rawBpm !== null) bpmFound += 1;
 
       const preset = buildEnrichedVsPreset(row.genre, rawBpm);
       const check = validateVsConfig(preset);
       if (!check.ok || !check.config) {
+        processed += 1;
         console.warn(`[enrich:vs] Preset inválido para "${row.title}":`, check);
-        continue;
+        return;
       }
-
-      const sourceLabel = rawBpm !== null ? `Deezer ${rawBpm} -> ${check.config.bpm} BPM` : `Gênero ${check.config.bpm} BPM`;
-      console.log(
-        `  [${i + 1}/${rows.length}] ${row.artist} — ${row.title} (${row.genre}) => ${check.config.styleId} | ${check.config.timeSignature?.join("/")} | ${sourceLabel}`
-      );
 
       if (!opts.dryRun) {
         const { error: upErr } = await supabase
@@ -199,6 +252,7 @@ async function run(): Promise<void> {
           .update({ vs_config: check.config })
           .eq("id", row.id);
         if (upErr) {
+          writeErrors += 1;
           console.error(`    Erro ao salvar "${row.title}": ${upErr.message}`);
         } else {
           updated += 1;
@@ -207,11 +261,24 @@ async function run(): Promise<void> {
         updated += 1;
       }
 
-      if (i < rows.length - 1) await sleep(250);
-    }
+      processed += 1;
+      if (verbose) {
+        const sourceLabel =
+          rawBpm !== null
+            ? `Deezer ${rawBpm} -> ${check.config.bpm} BPM`
+            : `Gênero ${check.config.bpm} BPM`;
+        console.log(
+          `  [${idx + 1}/${rows.length}] ${row.artist} — ${row.title} (${row.genre}) => ${check.config.styleId} | ${check.config.timeSignature?.join("/")} | ${sourceLabel}`
+        );
+      } else if (processed % 100 === 0 || processed === rows.length) {
+        console.log(
+          `  [progresso] ${processed}/${rows.length} | gravadas=${updated} | bpmReal=${bpmFound} | quotaHits=${quotaHits} | erros=${writeErrors}`
+        );
+      }
+    });
 
     console.log(
-      `\n[enrich:vs] Concluído! ${updated} processada(s), ${bpmFound} com BPM real da Deezer.${
+      `\n[enrich:vs] Concluído! ${updated} gravada(s), ${bpmFound} com BPM real da Deezer, ${quotaHits} quotaHits, ${writeErrors} erros.${
         opts.dryRun ? " (dry-run: nada foi gravado)" : ""
       }`
     );
@@ -243,23 +310,21 @@ async function run(): Promise<void> {
   );
 
   let bpmFound = 0;
-  for (let i = 0; i < filtered.length; i++) {
-    const song = filtered[i];
-    const rawBpm = await lookupDeezerBpm(song.artist, song.title);
+  let processed = 0;
+  await runPool(filtered, opts.concurrency, async (song) => {
+    const { bpm: rawBpm } = await lookupDeezerBpm(song.artist, song.title);
     if (rawBpm !== null) bpmFound += 1;
 
     const preset = buildEnrichedVsPreset(song.genre, rawBpm);
     const check = validateVsConfig(preset);
-    if (!check.ok || !check.config) continue;
-
-    console.log(
-      `  [${i + 1}/${filtered.length}] ${song.artist} — ${song.title} (${song.genre}) => ${check.config.styleId} | ${check.config.bpm} BPM`
-    );
-    if (!opts.dryRun) {
+    if (check.ok && check.config && !opts.dryRun) {
       song.vs_config = check.config;
     }
-    if (i < filtered.length - 1) await sleep(250);
-  }
+    processed += 1;
+    if (processed % 100 === 0 || processed === filtered.length) {
+      console.log(`  [local] ${processed}/${filtered.length} | bpmReal=${bpmFound}`);
+    }
+  });
 
   if (!opts.dryRun) {
     fs.writeFileSync(localPath, JSON.stringify(raw, null, 2), "utf-8");
