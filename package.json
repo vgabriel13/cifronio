@@ -9,7 +9,8 @@
     "lint": "next lint",
     "test": "vitest run",
     "test:watch": "vitest",
-    "import:pilot": "esbuild scripts/import-batch.ts --bundle --platform=node --packages=external --outfile=.tmp-import-batch.cjs && node .tmp-import-batch.cjs"
+    "import:pilot": "esbuild scripts/import-batch.ts --bundle --platform=node --packages=external --outfile=.tmp-import-batch.cjs && node .tmp-import-batch.cjs",
+    "enrich:vs": "esbuild scripts/enrich-vs-config.ts --bundle --platform=node --packages=external --outfile=.tmp-enrich-vs.cjs && node .tmp-enrich-vs.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.4",
