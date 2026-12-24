@@ -1,3 +1,5 @@
+import type { SongVsPreset } from "@/lib/vs/types";
+
 export type AccidentalPreference = "sharp" | "flat";
 
 export interface ChordPosition {
@@ -33,6 +35,7 @@ export interface Song {
   capo: number;
   source_url: string | null;
   content_blocks: ContentBlock[];
+  vs_config?: SongVsPreset | null;
   created_at: string;
 }
 

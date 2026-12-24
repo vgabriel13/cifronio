@@ -1,4 +1,4 @@
-const CACHE_NAME = "cifronio-v1";
+const CACHE_NAME = "cifronio-v2";
 const PRECACHE_URLS = [
   "/manifest.webmanifest",
   "/favicon.ico",

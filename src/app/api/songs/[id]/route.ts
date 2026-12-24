@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { deleteSong, getSongById, updateSong } from "@/lib/data/repository";
 import { requireWriteAuth } from "@/lib/security/auth";
-import { validateContentBlocks, validateUuidLike } from "@/lib/security/validation";
+import {
+  validateContentBlocks,
+  validateUuidLike,
+  validateVsConfig,
+} from "@/lib/security/validation";
 
 export async function GET(
   _request: Request,
@@ -49,6 +53,7 @@ export async function PATCH(
       original_key?: string;
       capo?: number;
       content_blocks?: unknown;
+      vs_config?: unknown;
     };
 
     let validatedContentBlocks = undefined;
@@ -60,6 +65,17 @@ export async function PATCH(
       validatedContentBlocks = check.blocks;
     }
 
+    let hasVsConfig = false;
+    let validatedVsConfig = undefined;
+    if (body.vs_config !== undefined) {
+      const vsCheck = validateVsConfig(body.vs_config);
+      if (!vsCheck.ok) {
+        return NextResponse.json({ error: vsCheck.error }, { status: 400 });
+      }
+      hasVsConfig = true;
+      validatedVsConfig = vsCheck.config;
+    }
+
     const updated = await updateSong(id, {
       title: body.title?.slice(0, 160),
       artist: body.artist?.slice(0, 120),
@@ -67,6 +83,7 @@ export async function PATCH(
       original_key: body.original_key?.slice(0, 8),
       capo: body.capo,
       ...(validatedContentBlocks ? { content_blocks: validatedContentBlocks } : {}),
+      ...(hasVsConfig ? { vs_config: validatedVsConfig } : {}),
     });
 
     if (!updated) {

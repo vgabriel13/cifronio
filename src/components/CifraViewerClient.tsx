@@ -54,6 +54,9 @@ import { useChordAudioSync } from "@/hooks/useChordAudioSync";
 import { useDynamicBeatScroll } from "@/hooks/useDynamicBeatScroll";
 import { useViewportProfile } from "@/hooks/useViewportProfile";
 import { useWakeLock } from "@/hooks/useWakeLock";
+import { useVsPlayer } from "@/hooks/useVsPlayer";
+import { VsPlayerBar } from "@/components/vs/VsPlayerBar";
+import { VsCustomizerDrawer } from "@/components/vs/VsCustomizerDrawer";
 import type { FollowerSensitivity } from "@/lib/audio/chordFollower";
 import {
   ALL_SCROLL_SPEEDS,
@@ -77,6 +80,7 @@ import {
 import {
   formatSemitoneDelta,
   inferAccidentalPreference,
+  transposeChord,
   transposeKey,
 } from "@/lib/music/transpose";
 
@@ -326,6 +330,46 @@ export function CifraViewerClient({
     capo: song.capo,
     accidentalPreference: accidentalPref,
   });
+
+  // Procedural VS backing track (opt-in, off by default)
+  const vs = useVsPlayer({
+    song,
+    semitones,
+    onBeforeStart: () => {
+      if (audioSync.isListening) {
+        audioSync.stopListening();
+      }
+    },
+  });
+
+  const handleToggleListening = async () => {
+    if (!audioSync.isListening && vs.isPlaying) {
+      vs.pause();
+    }
+    await audioSync.toggleListening();
+  };
+
+  const vsActiveChordLabel = useMemo(() => {
+    if (vs.activeChordIndex < 0) return null;
+    const ev = vs.timeline.events.find((e) => e.seqIndex === vs.activeChordIndex);
+    if (!ev) return null;
+    return transposeChord(ev.symbol, semitones, accidentalPref);
+  }, [vs.activeChordIndex, vs.timeline.events, semitones, accidentalPref]);
+
+  // Smooth auto-scroll following active VS chord when VS is playing
+  useEffect(() => {
+    if (!vs.isEnabled || !vs.isPlaying || vs.activeChordIndex < 0) return;
+    const el = document.querySelector<HTMLElement>(
+      `[data-chord-seq="${vs.activeChordIndex}"]`
+    );
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const upperBound = 120;
+    const lowerBound = window.innerHeight - 200;
+    if (rect.top < upperBound || rect.bottom > lowerBound) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [vs.isEnabled, vs.isPlaying, vs.activeChordIndex]);
 
   // Adaptive rhythm-aware scrolling (Dynamic default + 0.25x..2x)
   const dynamicScroll = useDynamicBeatScroll({
@@ -1122,6 +1166,19 @@ export function CifraViewerClient({
                 }
               : undefined
           }
+          vsSync={
+            vs.isEnabled
+              ? {
+                  enabled: true,
+                  activeChordIndex: vs.activeChordIndex,
+                  editDurationsMode: vs.editDurationsMode,
+                  durationOverrides: vs.config.chordDurationOverrides,
+                  defaultBeats: vs.config.defaultBeatsPerChord,
+                  onSelectChord: vs.seekToChord,
+                  onCycleChordDuration: vs.cycleChordDuration,
+                }
+              : undefined
+          }
         />
 
         {/* Agile End-of-Song Next Card when in Live Session */}
@@ -1277,6 +1334,12 @@ export function CifraViewerClient({
 
       {/* Collapsible Floating Bottom Stage Dock (Zero Duplicate Controls) */}
       <div className="fixed inset-x-0 bottom-0 z-40 border-t border-zinc-200/90 bg-white/95 pb-[env(safe-area-inset-bottom)] shadow-[0_-6px_24px_rgba(0,0,0,0.10)] backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-950/95">
+        {/* Optional VS Procedural Player Bar & Customizer Drawer (only when VS is enabled) */}
+        <VsCustomizerDrawer
+          vs={vs}
+          isAdminAuthenticated={isAdminAuthenticated}
+        />
+        <VsPlayerBar vs={vs} activeChordLabel={vsActiveChordLabel} />
         <div className="mx-auto max-w-3xl px-3">
           {/* Compact Collapsed Handle Bar (always slim when collapsed ~48px) */}
           <div className="flex h-12 items-center justify-between gap-2">
@@ -1342,29 +1405,53 @@ export function CifraViewerClient({
               </span>
             </div>
 
-            {/* Right: Expand / Collapse Toggle */}
-            <button
-              type="button"
-              onClick={() => setFooterExpanded((v) => !v)}
-              aria-expanded={footerExpanded}
-              aria-label={
-                footerExpanded
-                  ? "Recolher painel de controles"
-                  : "Expandir painel de controles"
-              }
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-300 bg-stone-50 px-3 text-xs font-bold text-zinc-800 transition hover:border-orange-500/50 active:scale-95 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-            >
-              {audioSync.isListening && (
-                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-              )}
-              <SlidersHorizontal className="h-3.5 w-3.5 text-orange-500" />
-              <span>{footerExpanded ? "Recolher" : "Controles"}</span>
-              {footerExpanded ? (
-                <ChevronDown className="h-4 w-4 text-zinc-500" />
-              ) : (
-                <ChevronUp className="h-4 w-4 text-zinc-500" />
-              )}
-            </button>
+            {/* Right: Quick VS Toggle + Expand / Collapse Toggle */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={vs.toggleVs}
+                aria-pressed={vs.isEnabled}
+                aria-label={
+                  vs.isEnabled
+                    ? "Desativar VS procedural"
+                    : "Ativar VS procedural"
+                }
+                className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-bold transition active:scale-95 ${
+                  vs.isEnabled
+                    ? "bg-violet-600 text-white shadow-xs"
+                    : "border border-zinc-300 bg-stone-50 text-zinc-700 hover:border-violet-500/50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                }`}
+              >
+                <Music2 className="h-3.5 w-3.5" />
+                <span>VS</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFooterExpanded((v) => !v)}
+                aria-expanded={footerExpanded}
+                aria-label={
+                  footerExpanded
+                    ? "Recolher painel de controles"
+                    : "Expandir painel de controles"
+                }
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-300 bg-stone-50 px-3 text-xs font-bold text-zinc-800 transition hover:border-orange-500/50 active:scale-95 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              >
+                {audioSync.isListening && (
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                )}
+                {vs.isEnabled && (
+                  <span className="h-2 w-2 rounded-full bg-violet-500" />
+                )}
+                <SlidersHorizontal className="h-3.5 w-3.5 text-orange-500" />
+                <span>{footerExpanded ? "Recolher" : "Controles"}</span>
+                {footerExpanded ? (
+                  <ChevronDown className="h-4 w-4 text-zinc-500" />
+                ) : (
+                  <ChevronUp className="h-4 w-4 text-zinc-500" />
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Expanded Panel: Single incidence of every secondary control */}
@@ -1450,7 +1537,7 @@ export function CifraViewerClient({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={audioSync.toggleListening}
+                    onClick={handleToggleListening}
                     disabled={audioSync.isStarting}
                     aria-pressed={audioSync.isListening}
                     aria-label={
@@ -1472,6 +1559,25 @@ export function CifraViewerClient({
                       <MicOff className="h-4 w-4" />
                     )}
                     <span>{audioSync.isListening ? "Ouvindo" : "Ouvir"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={vs.toggleVs}
+                    aria-pressed={vs.isEnabled}
+                    aria-label={
+                      vs.isEnabled
+                        ? "Desativar VS procedural"
+                        : "Ativar VS procedural"
+                    }
+                    className={`flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition active:scale-95 ${
+                      vs.isEnabled
+                        ? "bg-violet-600 text-white shadow-xs"
+                        : "border border-zinc-300 bg-stone-50 text-zinc-800 hover:border-violet-500/50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                    }`}
+                  >
+                    <Music2 className="h-4 w-4" />
+                    <span>{vs.isEnabled ? "VS On" : "VS"}</span>
                   </button>
 
                   <button

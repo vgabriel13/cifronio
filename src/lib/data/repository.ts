@@ -14,6 +14,7 @@ import type {
   SongNavQueue,
   SongSummary,
 } from "@/lib/types";
+import type { SongVsPreset } from "@/lib/vs/types";
 import { buildSongSlug } from "@/lib/slug";
 import { normalizeGenre } from "@/lib/music/genres";
 import {
@@ -643,6 +644,7 @@ export interface CreateSongInput {
   capo?: number;
   source_url?: string | null;
   content_blocks: ContentBlock[];
+  vs_config?: SongVsPreset | null;
   slug?: string;
 }
 
@@ -664,18 +666,23 @@ export async function createSong(input: CreateSongInput): Promise<Song> {
       candidateSlug = `${baseSlug}-${attempt + 2}`;
     }
 
+    const insertPayload: Record<string, unknown> = {
+      slug: candidateSlug,
+      title: input.title.trim(),
+      artist: input.artist.trim(),
+      genre: normalizedGenre,
+      original_key: input.original_key.trim() || "C",
+      capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
+      source_url: input.source_url || null,
+      content_blocks: input.content_blocks,
+    };
+    if (input.vs_config !== undefined) {
+      insertPayload.vs_config = input.vs_config;
+    }
+
     const { data, error } = await supabase
       .from("songs")
-      .insert({
-        slug: candidateSlug,
-        title: input.title.trim(),
-        artist: input.artist.trim(),
-        genre: normalizedGenre,
-        original_key: input.original_key.trim() || "C",
-        capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
-        source_url: input.source_url || null,
-        content_blocks: input.content_blocks,
-      })
+      .insert(insertPayload)
       .select("*")
       .single();
 
@@ -703,6 +710,7 @@ export async function createSong(input: CreateSongInput): Promise<Song> {
     capo: Math.max(0, Math.min(12, Number(input.capo) || 0)),
     source_url: input.source_url || null,
     content_blocks: input.content_blocks,
+    ...(input.vs_config !== undefined ? { vs_config: input.vs_config } : {}),
     created_at: new Date().toISOString(),
   };
 
@@ -720,12 +728,13 @@ export async function updateSong(
     original_key?: string;
     capo?: number;
     content_blocks?: ContentBlock[];
+    vs_config?: SongVsPreset | null;
   }
 ): Promise<Song | null> {
   const supabase = getSupabaseAdminClient();
 
   if (supabase) {
-    const payload: Record<string, string | number | ContentBlock[]> = {};
+    const payload: Record<string, string | number | ContentBlock[] | SongVsPreset | null> = {};
     if (patch.title !== undefined) payload.title = patch.title.trim();
     if (patch.artist !== undefined) payload.artist = patch.artist.trim();
     if (patch.genre !== undefined) payload.genre = normalizeGenre(patch.genre);
@@ -735,6 +744,8 @@ export async function updateSong(
       payload.capo = Math.max(0, Math.min(12, Number(patch.capo) || 0));
     if (patch.content_blocks !== undefined)
       payload.content_blocks = patch.content_blocks;
+    if (patch.vs_config !== undefined)
+      payload.vs_config = patch.vs_config;
 
     const { data, error } = await supabase
       .from("songs")
@@ -765,6 +776,8 @@ export async function updateSong(
     song.capo = Math.max(0, Math.min(12, Number(patch.capo) || 0));
   if (patch.content_blocks !== undefined)
     song.content_blocks = patch.content_blocks;
+  if (patch.vs_config !== undefined)
+    song.vs_config = patch.vs_config;
   writeLocalStore(store);
   return song;
 }

@@ -5,6 +5,7 @@ import type {
   PlaylistWithSongs,
   SongSummary,
 } from "@/lib/types";
+import type { SongVsPreset } from "@/lib/vs/types";
 
 const PLAYLISTS_KEY = "cifronio:local:playlists:v1";
 const DELETED_PLAYLISTS_KEY = "cifronio:local:deleted_playlists:v1";
@@ -48,6 +49,7 @@ export interface SongMemoryEntry {
   semitones: number;
   accidentalPref?: AccidentalPreference;
   scrollSpeed?: ScrollSpeedSetting;
+  vsConfig?: SongVsPreset;
   updatedAt: string;
 }
 

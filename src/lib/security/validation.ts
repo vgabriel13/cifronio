@@ -1,4 +1,14 @@
 import type { ContentBlock } from "@/lib/types";
+import {
+  VS_CHANNEL_IDS,
+  type SongVsPreset,
+  type VsAssistanceLevel,
+  type VsChannelId,
+  type VsChannelMix,
+  type VsCompingInstrument,
+  type VsSubdivision,
+  type VsTimeSignature,
+} from "@/lib/vs/types";
 
 const ALLOWED_CIFRA_CLUB_HOSTS = new Set([
   "www.cifraclub.com.br",
@@ -163,4 +173,199 @@ export function validateContentBlocks(blocks: unknown): {
 
 export function validateUuidLike(id: string): boolean {
   return /^[a-zA-Z0-9_-]{4,80}$/.test(id);
+}
+
+const VALID_TIME_SIGNATURES = new Set(["4/4", "3/4", "2/4", "6/8"]);
+const VALID_SUBDIVISIONS = new Set<VsSubdivision>(["quarter", "eighth", "triplet"]);
+const VALID_COMPING_INSTRUMENTS = new Set<VsCompingInstrument>([
+  "piano",
+  "acoustic_guitar",
+]);
+const VALID_VS_CHANNEL_SET = new Set<string>(VS_CHANNEL_IDS);
+
+/**
+ * Validates an optional `vs_config` preset payload sent to POST/PATCH /api/songs.
+ * Accepts `null` to explicitly clear a stored database preset.
+ */
+export function validateVsConfig(raw: unknown): {
+  ok: true;
+  config: SongVsPreset | null;
+} | {
+  ok: false;
+  error: string;
+} {
+  if (raw === null) {
+    return { ok: true, config: null };
+  }
+
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "Configuração de VS inválida." };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const config: SongVsPreset = {};
+
+  if (obj.bpm !== undefined) {
+    if (typeof obj.bpm !== "number" || !Number.isFinite(obj.bpm)) {
+      return { ok: false, error: "BPM inválido." };
+    }
+    if (obj.bpm < 40 || obj.bpm > 220) {
+      return { ok: false, error: "BPM deve estar entre 40 e 220." };
+    }
+    config.bpm = Math.round(obj.bpm);
+  }
+
+  if (obj.timeSignature !== undefined) {
+    if (
+      !Array.isArray(obj.timeSignature) ||
+      obj.timeSignature.length !== 2 ||
+      !VALID_TIME_SIGNATURES.has(`${obj.timeSignature[0]}/${obj.timeSignature[1]}`)
+    ) {
+      return { ok: false, error: "Compasso inválido." };
+    }
+    config.timeSignature = [
+      obj.timeSignature[0],
+      obj.timeSignature[1],
+    ] as VsTimeSignature;
+  }
+
+  if (obj.styleId !== undefined) {
+    if (typeof obj.styleId !== "string" || !obj.styleId.trim() || obj.styleId.length > 40) {
+      return { ok: false, error: "Estilo de VS inválido." };
+    }
+    config.styleId = obj.styleId.trim();
+  }
+
+  if (obj.level !== undefined) {
+    if (
+      typeof obj.level !== "number" ||
+      !Number.isInteger(obj.level) ||
+      obj.level < 1 ||
+      obj.level > 4
+    ) {
+      return { ok: false, error: "Nível de VS deve ser 1, 2, 3 ou 4." };
+    }
+    config.level = obj.level as VsAssistanceLevel;
+  }
+
+  if (obj.countInBars !== undefined) {
+    if (
+      typeof obj.countInBars !== "number" ||
+      !Number.isInteger(obj.countInBars) ||
+      obj.countInBars < 0 ||
+      obj.countInBars > 2
+    ) {
+      return { ok: false, error: "Contagem inicial deve ser 0, 1 ou 2 compassos." };
+    }
+    config.countInBars = obj.countInBars as 0 | 1 | 2;
+  }
+
+  if (obj.subdivision !== undefined) {
+    if (
+      typeof obj.subdivision !== "string" ||
+      !VALID_SUBDIVISIONS.has(obj.subdivision as VsSubdivision)
+    ) {
+      return { ok: false, error: "Subdivisão inválida." };
+    }
+    config.subdivision = obj.subdivision as VsSubdivision;
+  }
+
+  if (obj.swing !== undefined) {
+    if (typeof obj.swing !== "number" || !Number.isFinite(obj.swing)) {
+      return { ok: false, error: "Swing inválido." };
+    }
+    if (obj.swing < 0 || obj.swing > 0.5) {
+      return { ok: false, error: "Swing deve estar entre 0 e 0.5." };
+    }
+    config.swing = Number(obj.swing.toFixed(3));
+  }
+
+  if (obj.defaultBeatsPerChord !== undefined) {
+    if (obj.defaultBeatsPerChord !== 2 && obj.defaultBeatsPerChord !== 4) {
+      return { ok: false, error: "Tempos padrão por acorde devem ser 2 ou 4." };
+    }
+    config.defaultBeatsPerChord = obj.defaultBeatsPerChord;
+  }
+
+  if (obj.compingInstrument !== undefined) {
+    if (
+      typeof obj.compingInstrument !== "string" ||
+      !VALID_COMPING_INSTRUMENTS.has(obj.compingInstrument as VsCompingInstrument)
+    ) {
+      return { ok: false, error: "Instrumento de harmonia inválido." };
+    }
+    config.compingInstrument = obj.compingInstrument as VsCompingInstrument;
+  }
+
+  if (obj.chordDurationOverrides !== undefined) {
+    if (
+      !obj.chordDurationOverrides ||
+      typeof obj.chordDurationOverrides !== "object" ||
+      Array.isArray(obj.chordDurationOverrides)
+    ) {
+      return { ok: false, error: "Overrides de duração por acorde inválidos." };
+    }
+    const entries = Object.entries(obj.chordDurationOverrides as Record<string, unknown>);
+    if (entries.length > 500) {
+      return { ok: false, error: "Excesso de overrides de duração por acorde (máx. 500)." };
+    }
+    const overrides: Record<number, number> = {};
+    for (const [k, v] of entries) {
+      if (!/^\d+$/.test(k)) {
+        return { ok: false, error: "Índice de acorde inválido nos overrides." };
+      }
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 1 || v > 16) {
+        return { ok: false, error: "Duração por acorde deve estar entre 1 e 16 tempos." };
+      }
+      overrides[Number(k)] = Math.round(v);
+    }
+    config.chordDurationOverrides = overrides;
+  }
+
+  if (obj.mixer !== undefined) {
+    if (!obj.mixer || typeof obj.mixer !== "object" || Array.isArray(obj.mixer)) {
+      return { ok: false, error: "Mixer inválido." };
+    }
+    const mixer: Partial<Record<VsChannelId, Partial<VsChannelMix>>> = {};
+    for (const [ch, val] of Object.entries(obj.mixer as Record<string, unknown>)) {
+      if (!VALID_VS_CHANNEL_SET.has(ch)) {
+        return { ok: false, error: `Canal de mixer inválido: ${ch}.` };
+      }
+      if (!val || typeof val !== "object" || Array.isArray(val)) {
+        return { ok: false, error: `Configuração inválida no canal ${ch}.` };
+      }
+      const chObj = val as Record<string, unknown>;
+      const chPatch: Partial<VsChannelMix> = {};
+      if (chObj.volumeDb !== undefined) {
+        if (
+          typeof chObj.volumeDb !== "number" ||
+          !Number.isFinite(chObj.volumeDb) ||
+          chObj.volumeDb < -48 ||
+          chObj.volumeDb > 6
+        ) {
+          return {
+            ok: false,
+            error: `Volume do canal ${ch} deve estar entre -48 e 6 dB.`,
+          };
+        }
+        chPatch.volumeDb = Number(chObj.volumeDb.toFixed(1));
+      }
+      if (chObj.muted !== undefined) {
+        if (typeof chObj.muted !== "boolean") {
+          return { ok: false, error: `Campo muted inválido no canal ${ch}.` };
+        }
+        chPatch.muted = chObj.muted;
+      }
+      if (chObj.solo !== undefined) {
+        if (typeof chObj.solo !== "boolean") {
+          return { ok: false, error: `Campo solo inválido no canal ${ch}.` };
+        }
+        chPatch.solo = chObj.solo;
+      }
+      mixer[ch as VsChannelId] = chPatch;
+    }
+    config.mixer = mixer;
+  }
+
+  return { ok: true, config };
 }

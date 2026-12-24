@@ -19,6 +19,16 @@ export interface ChordSheetSessionSyncProps {
   onSelectChord?: (seqIndex: number) => void;
 }
 
+export interface ChordSheetVsSyncProps {
+  enabled: boolean;
+  activeChordIndex: number;
+  editDurationsMode: boolean;
+  durationOverrides: Record<number, number>;
+  defaultBeats: number;
+  onSelectChord?: (seqIndex: number) => void;
+  onCycleChordDuration?: (seqIndex: number) => void;
+}
+
 interface ChordSheetRendererProps {
   blocks: ContentBlock[];
   semitones?: number;
@@ -28,6 +38,7 @@ interface ChordSheetRendererProps {
   className?: string;
   audioSync?: ChordSheetAudioSyncProps;
   sessionSync?: ChordSheetSessionSyncProps;
+  vsSync?: ChordSheetVsSyncProps;
 }
 
 export function ChordSheetRenderer({
@@ -39,6 +50,7 @@ export function ChordSheetRenderer({
   className = "",
   audioSync,
   sessionSync,
+  vsSync,
 }: ChordSheetRendererProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const probeRef = useRef<HTMLSpanElement | null>(null);
@@ -141,11 +153,17 @@ export function ChordSheetRenderer({
 
   const audioSyncEnabled = Boolean(audioSync?.enabled);
   const sessionSyncEnabled = Boolean(sessionSync?.enabled);
-  const syncEnabled = audioSyncEnabled || sessionSyncEnabled;
+  const vsSyncEnabled = Boolean(vsSync?.enabled);
+  const vsEditDurations = Boolean(vsSyncEnabled && vsSync?.editDurationsMode);
+  const syncEnabled = audioSyncEnabled || sessionSyncEnabled || vsSyncEnabled;
 
   const handleChordClick = (seqIdx: number) => {
-    if (audioSyncEnabled) {
+    if (vsEditDurations) {
+      vsSync?.onCycleChordDuration?.(seqIdx);
+    } else if (audioSyncEnabled) {
       audioSync?.onSelectChord?.(seqIdx);
+    } else if (vsSyncEnabled) {
+      vsSync?.onSelectChord?.(seqIdx);
     } else if (sessionSyncEnabled && sessionSync?.canSelect) {
       sessionSync.onSelectChord?.(seqIdx);
     }
@@ -153,13 +171,30 @@ export function ChordSheetRenderer({
 
   const isChordClickable = (seqIdx: number | undefined) => {
     if (seqIdx === undefined) return false;
+    if (vsEditDurations || vsSyncEnabled) return true;
     if (audioSyncEnabled) return true;
     return Boolean(sessionSyncEnabled && sessionSync?.canSelect);
+  };
+
+  const getChordDurationBadge = (seqIdx: number | undefined) => {
+    if (!vsEditDurations || seqIdx === undefined || !vsSync) return null;
+    const beats = vsSync.durationOverrides[seqIdx] ?? vsSync.defaultBeats;
+    return (
+      <sup className="ml-0.5 rounded bg-violet-600 px-1 py-0 font-sans text-[9px] font-bold text-white">
+        {beats}t
+      </sup>
+    );
   };
 
   const getChordStateClasses = (seqIdx: number | undefined, isPill: boolean) => {
     if (!syncEnabled || seqIdx === undefined) {
       return isPill ? "rounded bg-orange-500/10 px-1.5 py-0.5" : "";
+    }
+
+    if (vsSyncEnabled && vsSync!.activeChordIndex === seqIdx) {
+      return isPill
+        ? "rounded bg-violet-500/25 px-1.5 py-0.5 text-violet-700 ring-2 ring-violet-500 transition-all dark:text-violet-200"
+        : "-mx-0.5 rounded bg-violet-500/25 px-0.5 text-violet-700 ring-2 ring-violet-500 transition-all dark:text-violet-200";
     }
 
     if (audioSyncEnabled) {
@@ -249,6 +284,7 @@ export function ChordSheetRenderer({
                       }`}
                     >
                       {chord}
+                      {getChordDurationBadge(seqIdx)}
                     </span>
                   );
                 })}
@@ -310,6 +346,7 @@ export function ChordSheetRenderer({
                               }`}
                             >
                               {seg.chord}
+                              {getChordDurationBadge(seqIdx)}
                             </span>
                           </React.Fragment>
                         );
