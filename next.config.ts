@@ -7,7 +7,7 @@ const contentSecurityPolicy = [
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
   "connect-src 'self' https://*.supabase.co wss://*.supabase.co",
-  "worker-src 'self'",
+  "worker-src 'self' blob:",
   "media-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
