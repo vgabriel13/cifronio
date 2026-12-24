@@ -17,6 +17,26 @@ import { findChordEventAtBeat } from "@/lib/vs/timelineBuilder";
 
 type ToneModule = typeof import("tone");
 
+let cachedToneModule: ToneModule | null = null;
+let cachedTonePromise: Promise<ToneModule> | null = null;
+
+/**
+ * Preloads the Tone.js bundle into memory without creating/resuming AudioContext
+ * until a user gesture calls `Tone.start()`. Calling this when the user enables VS
+ * ensures `Tone.start()` runs directly inside the subsequent Play button gesture
+ * on iOS/Safari and mobile Chrome.
+ */
+export function preloadTone(): Promise<ToneModule> {
+  if (cachedToneModule) return Promise.resolve(cachedToneModule);
+  if (!cachedTonePromise) {
+    cachedTonePromise = import("tone").then((mod) => {
+      cachedToneModule = mod;
+      return mod;
+    });
+  }
+  return cachedTonePromise;
+}
+
 interface ChannelBus {
   gain: import("tone").Gain;
   volume: import("tone").Volume;
@@ -108,8 +128,11 @@ export class VsEngine {
     }
 
     this.initPromise = (async () => {
-      const Tone = await import("tone");
+      const Tone = await preloadTone();
       await Tone.start();
+      if (Tone.getContext().state !== "running") {
+        await Tone.getContext().resume();
+      }
       this.Tone = Tone;
 
       const limiter = new Tone.Limiter(-2).toDestination();
@@ -238,8 +261,8 @@ export class VsEngine {
       this.applyCompingInstrument(this.config.compingInstrument);
 
       this.applyTransportParams();
-      this.applyMixerAndLevel(true);
       this.initialized = true;
+      this.applyMixerAndLevel(true);
     })();
 
     return this.initPromise;
@@ -450,25 +473,29 @@ export class VsEngine {
     const energy = event?.energy ?? 0.6;
 
     // Level 1: Metronome Click & Subdivisions
-    if (isWholeBeat) {
-      const beatInBar = Math.floor(barBeat);
-      if (beatInBar === 0) {
-        this.clickHigh?.triggerAttackRelease("C6", "32n", time, 0.85);
-      } else {
-        this.clickLow?.triggerAttackRelease("G5", "32n", time, 0.6);
+    try {
+      if (isWholeBeat) {
+        const beatInBar = Math.floor(barBeat);
+        if (beatInBar === 0) {
+          this.clickHigh?.triggerAttackRelease("C6", "32n", time, 0.85);
+        } else {
+          this.clickLow?.triggerAttackRelease("G5", "32n", time, 0.6);
+        }
+        this.emitState(time, {
+          isPlaying: true,
+          isCountingIn: false,
+          countInBeat: 0,
+          currentBeat: beatInBar,
+          currentBar: barIndex,
+          activeChordIndex: event?.seqIndex ?? -1,
+        });
+      } else if (this.config.subdivision === "eighth" && stepInBeat === 2) {
+        this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.25);
+      } else if (this.config.subdivision === "triplet") {
+        this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.22);
       }
-      this.emitState(time, {
-        isPlaying: true,
-        isCountingIn: false,
-        countInBeat: 0,
-        currentBeat: beatInBar,
-        currentBar: barIndex,
-        activeChordIndex: event?.seqIndex ?? -1,
-      });
-    } else if (this.config.subdivision === "eighth" && stepInBeat === 2) {
-      this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.25);
-    } else if (this.config.subdivision === "triplet") {
-      this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.22);
+    } catch (err) {
+      console.error("[VsEngine] Metronome tick error:", err);
     }
 
     // Only trigger style instruments on 16th-aligned beats (or whole beats in triplet mode)
@@ -485,95 +512,103 @@ export class VsEngine {
 
       // Level 2: Drums
       if (this.config.level >= 2) {
-        if (matchesStep(drumPattern.kick, patternBeat)) {
-          const h = humanizeNote(0.88, energy, 0.004);
-          this.kick?.triggerAttackRelease("C1", "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-        }
-        if (matchesStep(drumPattern.snare, patternBeat)) {
-          const h = humanizeNote(0.68, energy, 0.006);
-          this.snare?.triggerAttackRelease("16n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-        }
-        if (matchesStep(drumPattern.rimshot, patternBeat)) {
-          const h = humanizeNote(0.55, energy, 0.005);
-          this.rimshot?.triggerAttackRelease("G4", "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-        }
-        if (drumPattern.hihatOpen && matchesStep(drumPattern.hihatOpen, patternBeat)) {
-          const h = humanizeNote(0.32, energy, 0.005);
-          this.hihatOpen?.triggerAttackRelease("8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-        } else if (matchesStep(drumPattern.hihat, patternBeat)) {
-          const accent = isWholeBeat ? 0.24 : 0.14;
-          const h = humanizeNote(accent, energy, 0.005);
-          this.hihatClosed?.triggerAttackRelease("32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
-        }
-        if (
-          drumPattern.crash &&
-          (isSectionStart || (barIndex === 0 && patternBeat < 0.02)) &&
-          energy >= 0.78 &&
-          matchesStep(drumPattern.crash, patternBeat)
-        ) {
-          this.crash?.triggerAttackRelease("2n", time, 0.28);
+        try {
+          if (matchesStep(drumPattern.kick, patternBeat)) {
+            const h = humanizeNote(0.88, energy, 0.004);
+            this.kick?.triggerAttackRelease("C1", "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+          }
+          if (matchesStep(drumPattern.snare, patternBeat)) {
+            const h = humanizeNote(0.68, energy, 0.006);
+            this.snare?.triggerAttackRelease("16n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+          }
+          if (matchesStep(drumPattern.rimshot, patternBeat)) {
+            const h = humanizeNote(0.55, energy, 0.005);
+            this.rimshot?.triggerAttackRelease("G4", "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+          }
+          if (drumPattern.hihatOpen && matchesStep(drumPattern.hihatOpen, patternBeat)) {
+            const h = humanizeNote(0.32, energy, 0.005);
+            this.hihatOpen?.triggerAttackRelease(280, "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+          } else if (matchesStep(drumPattern.hihat, patternBeat)) {
+            const accent = isWholeBeat ? 0.24 : 0.14;
+            const h = humanizeNote(accent, energy, 0.005);
+            this.hihatClosed?.triggerAttackRelease(320, "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+          }
+          if (
+            drumPattern.crash &&
+            (isSectionStart || (barIndex === 0 && patternBeat < 0.02)) &&
+            energy >= 0.78 &&
+            matchesStep(drumPattern.crash, patternBeat)
+          ) {
+            this.crash?.triggerAttackRelease(240, "2n", time, 0.28);
+          }
+        } catch (err) {
+          console.error("[VsEngine] Drum tick error:", err);
         }
       }
 
       // Resolve current & next chord notes for Levels 3 and 4
       if (this.config.level >= 3 && event) {
-        const resolved = resolveChordNotes(event.symbol, this.semitones);
-        if (resolved) {
-          const nextEv = this.timeline.events[event.seqIndex + 1];
-          const nextResolved: ResolvedChordNotes | null = nextEv
-            ? resolveChordNotes(nextEv.symbol, this.semitones)
-            : null;
+        try {
+          const resolved = resolveChordNotes(event.symbol, this.semitones);
+          if (resolved) {
+            const nextEv = this.timeline.events[event.seqIndex + 1];
+            const nextResolved: ResolvedChordNotes | null = nextEv
+              ? resolveChordNotes(nextEv.symbol, this.semitones)
+              : null;
 
-          // Pad: sustains smoothly on chord change
-          if (event.seqIndex !== this.lastChordSeqIndex) {
-            this.lastChordSeqIndex = event.seqIndex;
-            this.triggerPadChord(resolved, event.durationBeats * beatDurationSec, energy, time);
-          }
+            // Pad: sustains smoothly on chord change
+            if (event.seqIndex !== this.lastChordSeqIndex) {
+              this.lastChordSeqIndex = event.seqIndex;
+              this.triggerPadChord(resolved, event.durationBeats * beatDurationSec, energy, time);
+            }
 
-          // Bass: follows style pattern degrees
-          const bassHit = style.patterns.bass.find(
-            (b) => Math.abs(b.beat - patternBeat) <= 0.02
-          );
-          if (bassHit) {
-            const midi = resolveBassDegreeMidi(resolved, bassHit.degree, nextResolved);
-            const freq = this.Tone.Frequency(midi, "midi").toFrequency();
-            const dur = Math.max(stepDurationSec, bassHit.duration * beatDurationSec * 0.92);
-            const h = humanizeNote(bassHit.velocity, energy, 0.005);
-            this.bassSynth?.triggerAttackRelease(
-              freq,
-              dur,
-              time + Math.max(0, h.timingOffsetSec),
-              h.velocity
+            // Bass: follows style pattern degrees
+            const bassHit = style.patterns.bass.find(
+              (b) => Math.abs(b.beat - patternBeat) <= 0.02
             );
-          }
-
-          // Level 4: Comping with voice leading & micro-strumming
-          if (this.config.level >= 4) {
-            const compHit = style.patterns.comping.find(
-              (c) => Math.abs(c.beat - patternBeat) <= 0.02
-            );
-            if (compHit) {
-              const voicing = computeNextVoicing(
-                resolved.pitchClasses,
-                compHit.voicing,
-                this.prevCompingVoicing
+            if (bassHit) {
+              const midi = resolveBassDegreeMidi(resolved, bassHit.degree, nextResolved);
+              const freq = this.Tone.Frequency(midi, "midi").toFrequency();
+              const dur = Math.max(stepDurationSec, bassHit.duration * beatDurationSec * 0.92);
+              const h = humanizeNote(bassHit.velocity, energy, 0.005);
+              this.bassSynth?.triggerAttackRelease(
+                freq,
+                dur,
+                time + Math.max(0, h.timingOffsetSec),
+                h.velocity
               );
-              this.prevCompingVoicing = voicing;
+            }
 
-              const dur = Math.max(0.08, compHit.duration * beatDurationSec * 0.9);
-              const isStrum =
-                this.config.compingInstrument === "acoustic_guitar" ||
-                compHit.voicing === "STRUM";
-              const strumStepSec = isStrum ? 0.014 : 0;
+            // Level 4: Comping with voice leading & micro-strumming
+            if (this.config.level >= 4) {
+              const compHit = style.patterns.comping.find(
+                (c) => Math.abs(c.beat - patternBeat) <= 0.02
+              );
+              if (compHit) {
+                const voicing = computeNextVoicing(
+                  resolved.pitchClasses,
+                  compHit.voicing,
+                  this.prevCompingVoicing
+                );
+                this.prevCompingVoicing = voicing;
 
-              voicing.forEach((midi, idx) => {
-                const freq = this.Tone!.Frequency(midi, "midi").toFrequency();
-                const h = humanizeNote(compHit.velocity * 0.6, energy, 0.004);
-                const noteTime = time + idx * strumStepSec + Math.max(0, h.timingOffsetSec);
-                this.compingSynth?.triggerAttackRelease(freq, dur, noteTime, h.velocity);
-              });
+                const dur = Math.max(0.08, compHit.duration * beatDurationSec * 0.9);
+                const isStrum =
+                  this.config.compingInstrument === "acoustic_guitar" ||
+                  compHit.voicing === "STRUM";
+                const strumStepSec = isStrum ? 0.014 : 0;
+
+                voicing.forEach((midi, idx) => {
+                  const freq = this.Tone!.Frequency(midi, "midi").toFrequency();
+                  const h = humanizeNote(compHit.velocity * 0.6, energy, 0.004);
+                  const noteTime = time + idx * strumStepSec + Math.max(0, h.timingOffsetSec);
+                  this.compingSynth?.triggerAttackRelease(freq, dur, noteTime, h.velocity);
+                });
+              }
             }
           }
+        } catch (err) {
+          console.error("[VsEngine] Harmony tick error:", err);
         }
       }
     }
@@ -615,6 +650,10 @@ export class VsEngine {
   public async play(startFromChordSeqIndex?: number): Promise<void> {
     await this.init();
     if (!this.Tone) return;
+    await this.Tone.start();
+    if (this.Tone.getContext().state !== "running") {
+      await this.Tone.getContext().resume();
+    }
 
     if (startFromChordSeqIndex !== undefined) {
       this.seekToChord(startFromChordSeqIndex, true);

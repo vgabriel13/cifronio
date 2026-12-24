@@ -21,7 +21,7 @@ import {
   toSongVsPreset,
 } from "@/lib/vs/styles";
 import { buildVsTimelineFromBlocks } from "@/lib/vs/timelineBuilder";
-import { VsEngine } from "@/lib/vs/vsEngine";
+import { preloadTone, VsEngine } from "@/lib/vs/vsEngine";
 import { getSongMemory, saveSongMemory } from "@/lib/storage/localUserStore";
 
 export interface UseVsPlayerOptions {
@@ -217,6 +217,8 @@ export function useVsPlayer({
   const enableVs = useCallback(() => {
     setError(null);
     setIsEnabled(true);
+    // Preload Tone.js in background so Play invokes AudioContext unlock inside the click gesture
+    void preloadTone().catch(() => {});
   }, []);
 
   const disableVs = useCallback(() => {
