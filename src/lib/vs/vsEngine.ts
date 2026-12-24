@@ -62,6 +62,7 @@ export class VsEngine {
   private initPromise: Promise<void> | null = null;
 
   private masterGain: import("tone").Gain | null = null;
+  private compressor: import("tone").Compressor | null = null;
   private limiter: import("tone").Limiter | null = null;
   private buses: Partial<Record<VsChannelId, ChannelBus>> = {};
 
@@ -73,6 +74,7 @@ export class VsEngine {
   // Level 2: Drums
   private kick: import("tone").MembraneSynth | null = null;
   private snare: import("tone").NoiseSynth | null = null;
+  private snareBody: import("tone").MembraneSynth | null = null;
   private snareFilter: import("tone").Filter | null = null;
   private rimshot: import("tone").MembraneSynth | null = null;
   private hihatClosed: import("tone").MetalSynth | null = null;
@@ -135,9 +137,16 @@ export class VsEngine {
       }
       this.Tone = Tone;
 
-      const limiter = new Tone.Limiter(-2).toDestination();
-      const masterGain = new Tone.Gain(0.9).connect(limiter);
+      const limiter = new Tone.Limiter(-1).toDestination();
+      const compressor = new Tone.Compressor({
+        threshold: -14,
+        ratio: 3.5,
+        attack: 0.005,
+        release: 0.12,
+      }).connect(limiter);
+      const masterGain = new Tone.Gain(1.25).connect(compressor);
       this.limiter = limiter;
+      this.compressor = compressor;
       this.masterGain = masterGain;
 
       // Create 5 isolated channel buses with smooth gain + dB volume control
@@ -147,53 +156,60 @@ export class VsEngine {
         this.buses[ch] = { gain, volume };
       }
 
-      // Level 1: Metronome (accented beat 1, regular beats, soft subdivisions)
+      // Level 1: Metronome (accented beat 1, regular beats, clear subdivisions)
       this.clickHigh = new Tone.MembraneSynth({
         pitchDecay: 0.008,
         octaves: 2,
-        envelope: { attack: 0.001, decay: 0.045, sustain: 0, release: 0.02 },
+        envelope: { attack: 0.001, decay: 0.06, sustain: 0, release: 0.03 },
       }).connect(this.buses.metronome!.volume);
 
       this.clickLow = new Tone.MembraneSynth({
         pitchDecay: 0.008,
-        octaves: 1.5,
-        envelope: { attack: 0.001, decay: 0.04, sustain: 0, release: 0.02 },
+        octaves: 1.6,
+        envelope: { attack: 0.001, decay: 0.06, sustain: 0, release: 0.03 },
       }).connect(this.buses.metronome!.volume);
 
       this.clickSub = new Tone.MembraneSynth({
         pitchDecay: 0.005,
         octaves: 1.2,
-        envelope: { attack: 0.001, decay: 0.025, sustain: 0, release: 0.015 },
+        envelope: { attack: 0.001, decay: 0.04, sustain: 0, release: 0.02 },
       }).connect(this.buses.metronome!.volume);
 
-      // Level 2: Synthesized Drum Kit
+      // Level 2: Synthesized Drum Kit (tuned for clarity on mobile & laptop speakers)
       this.kick = new Tone.MembraneSynth({
-        pitchDecay: 0.05,
-        octaves: 5.5,
+        pitchDecay: 0.045,
+        octaves: 5,
         oscillator: { type: "sine" },
-        envelope: { attack: 0.001, decay: 0.28, sustain: 0.01, release: 0.14 },
+        envelope: { attack: 0.001, decay: 0.3, sustain: 0.01, release: 0.14 },
       }).connect(this.buses.drums!.volume);
 
       this.snareFilter = new Tone.Filter({
-        type: "bandpass",
-        frequency: 1900,
-        Q: 0.75,
+        type: "highpass",
+        frequency: 850,
+        Q: 0.6,
       }).connect(this.buses.drums!.volume);
 
       this.snare = new Tone.NoiseSynth({
         noise: { type: "white" },
-        envelope: { attack: 0.002, decay: 0.14, sustain: 0, release: 0.06 },
+        envelope: { attack: 0.001, decay: 0.15, sustain: 0, release: 0.07 },
       }).connect(this.snareFilter);
+
+      this.snareBody = new Tone.MembraneSynth({
+        pitchDecay: 0.02,
+        octaves: 2,
+        oscillator: { type: "triangle" },
+        envelope: { attack: 0.001, decay: 0.11, sustain: 0, release: 0.05 },
+      }).connect(this.buses.drums!.volume);
 
       this.rimshot = new Tone.MembraneSynth({
         pitchDecay: 0.012,
         octaves: 2.2,
         oscillator: { type: "triangle" },
-        envelope: { attack: 0.001, decay: 0.045, sustain: 0, release: 0.02 },
+        envelope: { attack: 0.001, decay: 0.055, sustain: 0, release: 0.025 },
       }).connect(this.buses.drums!.volume);
 
       this.hihatClosed = new Tone.MetalSynth({
-        envelope: { attack: 0.001, decay: 0.045, release: 0.01 },
+        envelope: { attack: 0.001, decay: 0.05, release: 0.015 },
         harmonicity: 5.1,
         modulationIndex: 32,
         resonance: 4200,
@@ -202,7 +218,7 @@ export class VsEngine {
       this.hihatClosed.frequency.value = 320;
 
       this.hihatOpen = new Tone.MetalSynth({
-        envelope: { attack: 0.001, decay: 0.24, release: 0.08 },
+        envelope: { attack: 0.001, decay: 0.25, release: 0.09 },
         harmonicity: 5.1,
         modulationIndex: 32,
         resonance: 3800,
@@ -211,7 +227,7 @@ export class VsEngine {
       this.hihatOpen.frequency.value = 280;
 
       this.crash = new Tone.MetalSynth({
-        envelope: { attack: 0.002, decay: 0.9, release: 0.35 },
+        envelope: { attack: 0.002, decay: 0.95, release: 0.35 },
         harmonicity: 5.4,
         modulationIndex: 28,
         resonance: 3200,
@@ -219,37 +235,37 @@ export class VsEngine {
       }).connect(this.buses.drums!.volume);
       this.crash.frequency.value = 240;
 
-      // Level 3: Bass + Warm Pad
+      // Level 3: Bass (sawtooth with warm lowpass for audible mid harmonics on small speakers) + Pad
       this.bassSynth = new Tone.MonoSynth({
-        oscillator: { type: "triangle" },
-        filter: { Q: 1.4, type: "lowpass", rolloff: -24 },
-        envelope: { attack: 0.012, decay: 0.18, sustain: 0.65, release: 0.16 },
+        oscillator: { type: "sawtooth" },
+        filter: { Q: 1.6, type: "lowpass", rolloff: -12 },
+        envelope: { attack: 0.01, decay: 0.2, sustain: 0.72, release: 0.16 },
         filterEnvelope: {
           attack: 0.01,
-          decay: 0.15,
-          sustain: 0.4,
-          release: 0.15,
-          baseFrequency: 180,
-          octaves: 2.1,
+          decay: 0.16,
+          sustain: 0.48,
+          release: 0.16,
+          baseFrequency: 360,
+          octaves: 2.5,
         },
       }).connect(this.buses.bass!.volume);
 
       this.padFilter = new Tone.Filter({
         type: "lowpass",
-        frequency: 1350,
+        frequency: 1850,
         Q: 0.6,
       }).connect(this.buses.pad!.volume);
 
       this.padSynth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: "sawtooth" },
-        envelope: { attack: 0.32, decay: 0.4, sustain: 0.72, release: 1.1 },
+        envelope: { attack: 0.28, decay: 0.4, sustain: 0.78, release: 1.1 },
       }).connect(this.padFilter);
       this.padSynth.maxPolyphony = 6;
 
       // Level 4: Comping Synth
       this.compingFilter = new Tone.Filter({
         type: "lowpass",
-        frequency: 2600,
+        frequency: 3200,
         Q: 0.5,
       }).connect(this.buses.comping!.volume);
 
@@ -274,16 +290,16 @@ export class VsEngine {
     this.currentCompingInstrument = inst;
 
     if (inst === "acoustic_guitar") {
-      this.compingFilter.frequency.value = 3400;
+      this.compingFilter.frequency.value = 4200;
       this.compingSynth.set({
         oscillator: { type: "sawtooth" },
-        envelope: { attack: 0.004, decay: 0.24, sustain: 0.12, release: 0.38 },
+        envelope: { attack: 0.004, decay: 0.28, sustain: 0.18, release: 0.4 },
       });
     } else {
-      this.compingFilter.frequency.value = 2300;
+      this.compingFilter.frequency.value = 3200;
       this.compingSynth.set({
         oscillator: { type: "triangle" },
-        envelope: { attack: 0.009, decay: 0.42, sustain: 0.24, release: 0.55 },
+        envelope: { attack: 0.008, decay: 0.45, sustain: 0.28, release: 0.55 },
       });
     }
   }
@@ -429,9 +445,9 @@ export class VsEngine {
         if (stepInBeat === 0) {
           const isBarStart = beatIndex % beatsPerBar === 0;
           if (isBarStart) {
-            this.clickHigh?.triggerAttackRelease("C6", "32n", time, 0.9);
+            this.clickHigh?.triggerAttackRelease("C6", "32n", time, 0.95);
           } else {
-            this.clickLow?.triggerAttackRelease("G5", "32n", time, 0.7);
+            this.clickLow?.triggerAttackRelease("G5", "32n", time, 0.8);
           }
           this.emitState(time, {
             isPlaying: true,
@@ -477,9 +493,9 @@ export class VsEngine {
       if (isWholeBeat) {
         const beatInBar = Math.floor(barBeat);
         if (beatInBar === 0) {
-          this.clickHigh?.triggerAttackRelease("C6", "32n", time, 0.85);
+          this.clickHigh?.triggerAttackRelease("C6", "32n", time, 0.95);
         } else {
-          this.clickLow?.triggerAttackRelease("G5", "32n", time, 0.6);
+          this.clickLow?.triggerAttackRelease("G5", "32n", time, 0.78);
         }
         this.emitState(time, {
           isPlaying: true,
@@ -490,9 +506,9 @@ export class VsEngine {
           activeChordIndex: event?.seqIndex ?? -1,
         });
       } else if (this.config.subdivision === "eighth" && stepInBeat === 2) {
-        this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.25);
+        this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.42);
       } else if (this.config.subdivision === "triplet") {
-        this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.22);
+        this.clickSub?.triggerAttackRelease("D5", "64n", time, 0.42);
       }
     } catch (err) {
       console.error("[VsEngine] Metronome tick error:", err);
@@ -514,22 +530,24 @@ export class VsEngine {
       if (this.config.level >= 2) {
         try {
           if (matchesStep(drumPattern.kick, patternBeat)) {
-            const h = humanizeNote(0.88, energy, 0.004);
-            this.kick?.triggerAttackRelease("C1", "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+            const h = humanizeNote(0.95, energy, 0.004);
+            this.kick?.triggerAttackRelease("A1", "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
           }
           if (matchesStep(drumPattern.snare, patternBeat)) {
-            const h = humanizeNote(0.68, energy, 0.006);
-            this.snare?.triggerAttackRelease("16n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+            const h = humanizeNote(0.9, energy, 0.006);
+            const t = time + Math.max(0, h.timingOffsetSec);
+            this.snare?.triggerAttackRelease("16n", t, h.velocity);
+            this.snareBody?.triggerAttackRelease("D3", "16n", t, Math.min(1, h.velocity * 0.85));
           }
           if (matchesStep(drumPattern.rimshot, patternBeat)) {
-            const h = humanizeNote(0.55, energy, 0.005);
-            this.rimshot?.triggerAttackRelease("G4", "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
+            const h = humanizeNote(0.78, energy, 0.005);
+            this.rimshot?.triggerAttackRelease("A4", "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
           }
           if (drumPattern.hihatOpen && matchesStep(drumPattern.hihatOpen, patternBeat)) {
-            const h = humanizeNote(0.32, energy, 0.005);
+            const h = humanizeNote(0.7, energy, 0.005);
             this.hihatOpen?.triggerAttackRelease(280, "8n", time + Math.max(0, h.timingOffsetSec), h.velocity);
           } else if (matchesStep(drumPattern.hihat, patternBeat)) {
-            const accent = isWholeBeat ? 0.24 : 0.14;
+            const accent = isWholeBeat ? 0.8 : 0.55;
             const h = humanizeNote(accent, energy, 0.005);
             this.hihatClosed?.triggerAttackRelease(320, "32n", time + Math.max(0, h.timingOffsetSec), h.velocity);
           }
@@ -539,7 +557,7 @@ export class VsEngine {
             energy >= 0.78 &&
             matchesStep(drumPattern.crash, patternBeat)
           ) {
-            this.crash?.triggerAttackRelease(240, "2n", time, 0.28);
+            this.crash?.triggerAttackRelease(240, "2n", time, 0.6);
           }
         } catch (err) {
           console.error("[VsEngine] Drum tick error:", err);
@@ -600,7 +618,7 @@ export class VsEngine {
 
                 voicing.forEach((midi, idx) => {
                   const freq = this.Tone!.Frequency(midi, "midi").toFrequency();
-                  const h = humanizeNote(compHit.velocity * 0.6, energy, 0.004);
+                  const h = humanizeNote(compHit.velocity * 0.85, energy, 0.004);
                   const noteTime = time + idx * strumStepSec + Math.max(0, h.timingOffsetSec);
                   this.compingSynth?.triggerAttackRelease(freq, dur, noteTime, h.velocity);
                 });
@@ -643,7 +661,7 @@ export class VsEngine {
     this.padSynth.releaseAll(time);
 
     const freqs = voicing.map((m) => this.Tone!.Frequency(m, "midi").toFrequency());
-    const vel = Math.max(0.18, Math.min(0.55, 0.24 + energy * 0.26));
+    const vel = Math.max(0.48, Math.min(0.72, 0.48 + energy * 0.24));
     this.padSynth.triggerAttackRelease(freqs, Math.max(0.25, durationSec * 0.98), time, vel);
   }
 
@@ -760,6 +778,7 @@ export class VsEngine {
       this.clickSub,
       this.kick,
       this.snare,
+      this.snareBody,
       this.snareFilter,
       this.rimshot,
       this.hihatClosed,
@@ -771,6 +790,7 @@ export class VsEngine {
       this.compingSynth,
       this.compingFilter,
       this.masterGain,
+      this.compressor,
       this.limiter,
     ];
 

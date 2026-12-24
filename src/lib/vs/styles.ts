@@ -8,11 +8,11 @@ import type {
 import { normalizeGenre } from "@/lib/music/genres";
 
 export const DEFAULT_MIXER: Record<VsChannelId, VsChannelMix> = {
-  metronome: { volumeDb: -10, muted: false, solo: false },
-  drums: { volumeDb: -3, muted: false, solo: false },
-  bass: { volumeDb: -2, muted: false, solo: false },
-  pad: { volumeDb: -12, muted: false, solo: false },
-  comping: { volumeDb: -7, muted: false, solo: false },
+  metronome: { volumeDb: -4, muted: false, solo: false },
+  drums: { volumeDb: 2, muted: false, solo: false },
+  bass: { volumeDb: 1, muted: false, solo: false },
+  pad: { volumeDb: -6, muted: false, solo: false },
+  comping: { volumeDb: -1, muted: false, solo: false },
 };
 
 const SIXTEENTHS = [

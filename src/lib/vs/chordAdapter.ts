@@ -185,11 +185,11 @@ export function resolveChordNotes(
   const fifthPc = findByIntervals([7, 6, 8], 7);
   const seventhPc = findByIntervals([10, 11, 9], 0);
 
-  // Bass register: E1 (28) .. G2 (43) for warm contrabass feel
-  const rootMidi = pcToMidiInRange(rootPc, 28, 39);
-  const bassMidi = pcToMidiInRange(bassPc, 28, 39);
+  // Bass register: C2 (36) .. B2 (47) so bass lines remain audible on phone/laptop speakers
+  const rootMidi = pcToMidiInRange(rootPc, 36, 47);
+  const bassMidi = pcToMidiInRange(bassPc, 36, 47);
   const fifthMidi = pcToMidiInRange(fifthPc, rootMidi, rootMidi + 11);
-  const fifthLowMidi = fifthMidi - 12 >= 28 ? fifthMidi - 12 : fifthMidi;
+  const fifthLowMidi = fifthMidi - 12 >= 34 ? fifthMidi - 12 : fifthMidi;
   const thirdMidi = pcToMidiInRange(thirdPc, rootMidi, rootMidi + 11);
   const seventhMidi = pcToMidiInRange(seventhPc, rootMidi, rootMidi + 12);
 

@@ -214,13 +214,6 @@ export function useVsPlayer({
     return engineRef.current;
   }, [config, timeline, semitones, loopSectionId]);
 
-  const enableVs = useCallback(() => {
-    setError(null);
-    setIsEnabled(true);
-    // Preload Tone.js in background so Play invokes AudioContext unlock inside the click gesture
-    void preloadTone().catch(() => {});
-  }, []);
-
   const disableVs = useCallback(() => {
     setIsEnabled(false);
     setCustomizerOpen(false);
@@ -238,14 +231,6 @@ export function useVsPlayer({
       activeChordIndex: -1,
     });
   }, []);
-
-  const toggleVs = useCallback(() => {
-    if (isEnabled) {
-      disableVs();
-    } else {
-      enableVs();
-    }
-  }, [isEnabled, enableVs, disableVs]);
 
   const play = useCallback(
     async (startFromChordSeqIndex?: number) => {
@@ -268,6 +253,22 @@ export function useVsPlayer({
     },
     [onBeforeStart, ensureEngine, config, timeline, semitones, loopSectionId]
   );
+
+  const enableVs = useCallback(() => {
+    setError(null);
+    setIsEnabled(true);
+    // Start playback immediately inside the user's click gesture so audio unlocks and beats begin right away
+    void preloadTone().catch(() => {});
+    void play();
+  }, [play]);
+
+  const toggleVs = useCallback(() => {
+    if (isEnabled) {
+      disableVs();
+    } else {
+      enableVs();
+    }
+  }, [isEnabled, enableVs, disableVs]);
 
   const pause = useCallback(() => {
     engineRef.current?.pause();
